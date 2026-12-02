@@ -19,6 +19,7 @@ from datetime import datetime
 from typing import Callable
 
 from scripts.opencode_model_catalog import ModelCatalogError, load_model_catalog
+from scripts.model_selection_state import apply_success_preference, record_model_success
 from scripts.opencode_model_router import (
     _MODEL_ROUTE_CACHE,
     _MODEL_ROUTE_CACHE_TTL_SECONDS,
@@ -279,6 +280,57 @@ def _load_runtime_model_routes(project_root: str, *, force_refresh: bool = False
         catalog_loader=load_model_catalog,
     )
 
+
+def _apply_model_success_preference(
+    project_root: str,
+    candidates: list[dict],
+    *,
+    role: str,
+    task_scope: str,
+    profile_scope: str = "default",
+    active_job: dict | None = None,
+) -> list[dict]:
+    """Apply advisory ordering only to new Jobs and the current authorized route."""
+    if active_job is not None or not candidates:
+        return candidates
+    enabled = all(item.get("dynamic_preference_enabled", True) is not False for item in candidates)
+    return apply_success_preference(
+        project_root,
+        candidates,
+        role=role,
+        task_scope=task_scope,
+        profile_scope=profile_scope,
+        enabled=enabled,
+        active_job=active_job,
+        is_model_available=lambda model_id: not _is_model_temporarily_unavailable(model_id)[0],
+    )
+
+
+def _remember_verified_model_success(
+    project_root: str,
+    *,
+    role: str,
+    task_scope: str,
+    candidate: dict,
+    verification_category: str,
+    profile_scope: str = "default",
+) -> bool:
+    if not isinstance(candidate, dict):
+        return False
+    return record_model_success(
+        project_root,
+        role=role,
+        task_scope=task_scope,
+        profile_scope=profile_scope,
+        model_id=str(candidate.get("model_id") or ""),
+        verification_category=verification_category,
+        verified=True,
+        enabled=candidate.get("dynamic_preference_enabled", True) is not False,
+        catalog_snapshot_sha256=candidate.get("catalog_snapshot_sha256"),
+        policy_fingerprint=candidate.get("policy_fingerprint"),
+    )
+
+
 def _record_model_attempt(
     project_root: str,
     role: str,
@@ -303,6 +355,8 @@ def _record_model_attempt(
             "catalog_source": candidate.get("catalog_source", catalog_source),
             "catalog_fetched_at": candidate.get("catalog_fetched_at"),
             "catalog_snapshot_sha256": candidate.get("catalog_snapshot_sha256"),
+            "policy_fingerprint": candidate.get("policy_fingerprint"),
+            "selection_reason": candidate.get("selection_reason") or "catalog_order",
             "pricing_class": candidate.get("pricing_class"),
             "prices_per_million_tokens": candidate.get("prices_per_million_tokens"),
             "estimated_cost_usd": candidate.get("estimated_cost_usd"),
@@ -1550,7 +1604,7 @@ def _attempt_chunk_pdf_vision_recovery(
         snap = load_model_catalog(
             cache_path=_res_cat("cache_path", "data/runtime/opencode/go_models_cost.json"),
             metadata_path=_res_cat("metadata_path", "data/runtime/opencode/go_models_cost.meta.json"),
-            api_url=cat_cfg.get("api_url", "https://opencode.ai/inference/go/v1/models"),
+            project_root=root,
             timeout_seconds=int(cat_cfg.get("timeout_seconds", 30)),
         )
     except Exception as exc:
@@ -4523,7 +4577,7 @@ def _translate_text_asset(
                 snap = load_model_catalog(
                     cache_path=_res_cat("cache_path", "data/runtime/opencode/go_models_cost.json"),
                     metadata_path=_res_cat("metadata_path", "data/runtime/opencode/go_models_cost.meta.json"),
-                    api_url=cat_cfg.get("api_url", "https://opencode.ai/inference/go/v1/models"),
+                    project_root=root,
                     timeout_seconds=int(cat_cfg.get("timeout_seconds", 30)),
                 )
                 _vision_cache["loaded"] = (root, pol, snap.models or [])
@@ -5073,6 +5127,13 @@ def _translate_text_asset(
             nonlocal active_resume, repair_count, total_attempts, success_record
             nonlocal last_validation_hint, best_candidate_draft, best_validation
             nonlocal chunk_numeric_failure
+            candidate_list = _apply_model_success_preference(
+                project_root,
+                candidate_list,
+                role="translator",
+                task_scope="pdf_text_translation",
+                active_job=active_resume,
+            )
             for attempt_index, candidate in enumerate(candidate_list, 1):
                 if success_record is not None or total_attempts >= max_total_attempts_per_chunk or time.monotonic() >= chunk_deadline:
                     break
@@ -5923,6 +5984,32 @@ def _translate_text_asset(
         raise RuntimeError(
             f"Article quality gate blocked {asset_name}: {article_gate['blocking_reasons']}"
         )
+    candidate_by_id = {
+        str(item.get("model_id")): item
+        for item in model_candidates
+        if isinstance(item, dict) and item.get("model_id")
+    }
+    for verified_record in reversed(new_records):
+        model_id = str(verified_record.get("model_id") or "")
+        if not (
+            verified_record.get("state") == "complete"
+            and verified_record.get("remote_job_state") == "completed"
+            and verified_record.get("artifact_state") == "ARTIFACT_READY_CONFIRMED"
+            and verified_record.get("job_id")
+            and not verified_record.get("vision_translation_unvalidated")
+            and verified_record.get("recovery_mode") != "PDF_VISION_FALLBACK"
+        ):
+            continue
+        candidate = candidate_by_id.get(model_id)
+        if candidate is not None:
+            _remember_verified_model_success(
+                project_root,
+                role="translator",
+                task_scope="pdf_text_translation",
+                candidate=candidate,
+                verification_category="translator_pdf_text_validation_artifact_provenance",
+            )
+            break
     return "\n\n".join(part for part in translated_parts if part).strip() + "\n", new_records
 
 
@@ -7780,7 +7867,7 @@ def _adjudicate_and_filter_pdf_tail_pollution(
         snap = load_model_catalog(
             cache_path=_res_cat("cache_path", "data/runtime/opencode/go_models_cost.json"),
             metadata_path=_res_cat("metadata_path", "data/runtime/opencode/go_models_cost.meta.json"),
-            api_url=cat_cfg.get("api_url", "https://opencode.ai/inference/go/v1/models"),
+            project_root=root,
             timeout_seconds=int(cat_cfg.get("timeout_seconds", 30)),
         )
         res = adjudicate_pdf_page_suspected_spans(
@@ -8580,7 +8667,15 @@ def run_full_translation_worker(
         ordered_reviewers = (
             reviewer_candidates
             if pending_review_job is not None
-            else _order_available_candidates(reviewer_candidates)
+            else _order_available_candidates(
+                _apply_model_success_preference(
+                    project_root,
+                    reviewer_candidates,
+                    role="reviewer",
+                    task_scope="pdf_translation_review",
+                    active_job=pending_review_job,
+                )
+            )
         )
         round_fail_report = ""
         round_had_verdict_fail = False
@@ -8857,6 +8952,13 @@ def run_full_translation_worker(
                     manifest["status"] = "complete"
                     manifest["complete"] = True
                     _atomic_write_json(manifest_path, manifest)
+                    _remember_verified_model_success(
+                        project_root,
+                        role="reviewer",
+                        task_scope="pdf_translation_review",
+                        candidate=candidate,
+                        verification_category="reviewer_translation_report_validation",
+                    )
                     return {
                         "success": True,
                         "context_mode": manifest.get("context_mode"),
@@ -9716,13 +9818,32 @@ IMPORTANT: Return the complete Markdown article as your final assistant response
 __WORKER_ARTIFACT_INSTRUCTION__
 Do not use shell commands or write files."""
 
+    writer_task_scope = (
+        "paper_article_authoring"
+        if paper_bundle_path is not None or full_translation_path is not None or translated_captions_path is not None
+        else "general_article_authoring"
+    )
+    writer_profile_scope = (
+        slot_info.get("account_key")
+        if isinstance(slot_info.get("account_key"), str)
+        else "default"
+    )
     if active_job is not None:
         ordered_candidates = _prioritize_existing_job_for_resume(model_candidates, active_job)
         for item in ordered_candidates:
             if item.get("resume_existing_job_only"):
                 candidate_map[item["model_id"]] = item
     else:
-        ordered_candidates = _order_available_candidates(model_candidates)
+        ordered_candidates = _order_available_candidates(
+            _apply_model_success_preference(
+                project_root,
+                model_candidates,
+                role="writer",
+                task_scope=writer_task_scope,
+                profile_scope=writer_profile_scope,
+                active_job=active_job,
+            )
+        )
     cascade_chain = [item["model_id"] for item in ordered_candidates]
     last_error = ""
 
@@ -10045,6 +10166,14 @@ Do not use shell commands or write files."""
                     "output_sha256": _sha256_bytes(formal_output_file.read_bytes()),
                     "artifact_state": "ARTIFACT_READY_CONFIRMED",
                 })
+                _remember_verified_model_success(
+                    project_root,
+                    role="writer",
+                    task_scope=writer_task_scope,
+                    profile_scope=writer_profile_scope,
+                    candidate=candidate,
+                    verification_category="writer_artifact_receipt_content_structure",
+                )
                 return {
                     "success": True, "job_id": job_id, "model": model_id,
                     "terminal_state": "completed", "artifact_state": "ARTIFACT_READY_CONFIRMED",
@@ -10536,7 +10665,15 @@ Rules:
             if item.get("resume_existing_job_only"):
                 candidate_map[item["model_id"]] = item
     else:
-        ordered_candidates = _order_available_candidates(model_candidates)
+        ordered_candidates = _order_available_candidates(
+            _apply_model_success_preference(
+                project_root,
+                model_candidates,
+                role="reviewer",
+                task_scope="wechat_article_editorial_review",
+                active_job=active_job,
+            )
+        )
     cascade_chain = [item["model_id"] for item in ordered_candidates]
     last_error = ""
 
@@ -10670,6 +10807,14 @@ Rules:
                     "session_id": reviewer_session_id,
                     "output_sha256": _sha256_bytes(report_file.read_bytes()),
                 })
+                if parsed_rev["data"] is not None and parsed_rev["status"] in ("VALID_PASS", "VALID_FAIL"):
+                    _remember_verified_model_success(
+                        project_root,
+                        role="reviewer",
+                        task_scope="wechat_article_editorial_review",
+                        candidate=candidate,
+                        verification_category="reviewer_structured_report_hash_validation",
+                    )
                 return {
                     "success": True,
                     "job_id": job_id,
