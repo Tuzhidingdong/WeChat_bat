@@ -144,7 +144,9 @@ def _process_state(host: str, pid: int, token: str) -> str:
                 )
                 if not ok:
                     return "unknown"
-                observed = str(int(creation.value))
+                if int(exit_time.value) != 0:
+                    return "dead"
+                observed = f"windows:{int(creation.value)}"
             finally:
                 kernel32.CloseHandle(handle)
         except Exception:

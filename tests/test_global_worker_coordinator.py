@@ -399,6 +399,52 @@ class GlobalWorkerCoordinatorTests(unittest.TestCase):
         self.assertEqual(observed[0], observed[1])
         self.assertEqual(observed[0], observed[2])
 
+    def test_windows_process_identity_uses_prefixed_creation_time_and_exit_state(self) -> None:
+        import ctypes
+        import socket
+        from types import SimpleNamespace
+        from unittest.mock import patch
+        from scripts import global_worker_coordinator as module
+
+        class FakeApi:
+            def __init__(self, callback):
+                self.callback = callback
+                self.argtypes = None
+                self.restype = None
+
+            def __call__(self, *args):
+                return self.callback(*args)
+
+        def make_kernel(exit_value: int):
+            def get_times(handle, creation_ptr, exit_ptr, kernel_ptr, user_ptr):
+                ctypes.cast(creation_ptr, ctypes.POINTER(ctypes.c_ulonglong)).contents.value = 123456
+                ctypes.cast(exit_ptr, ctypes.POINTER(ctypes.c_ulonglong)).contents.value = exit_value
+                ctypes.cast(kernel_ptr, ctypes.POINTER(ctypes.c_ulonglong)).contents.value = 0
+                ctypes.cast(user_ptr, ctypes.POINTER(ctypes.c_ulonglong)).contents.value = 0
+                return 1
+
+            return SimpleNamespace(
+                OpenProcess=FakeApi(lambda *_args: 99),
+                GetProcessTimes=FakeApi(get_times),
+                CloseHandle=FakeApi(lambda *_args: 1),
+            )
+
+        with patch.object(module.os, "name", "nt"), \
+             patch.object(module.ctypes, "WinDLL", return_value=make_kernel(0), create=True), \
+             patch.object(module.ctypes, "set_last_error", lambda *_args: None, create=True):
+            self.assertEqual(
+                module._process_state(socket.gethostname(), 123, "windows:123456"),
+                "alive",
+            )
+
+        with patch.object(module.os, "name", "nt"), \
+             patch.object(module.ctypes, "WinDLL", return_value=make_kernel(55), create=True), \
+             patch.object(module.ctypes, "set_last_error", lambda *_args: None, create=True):
+            self.assertEqual(
+                module._process_state(socket.gethostname(), 123, "windows:123456"),
+                "dead",
+            )
+
     def test_pid_reuse_is_not_mistaken_for_the_original_process(self) -> None:
         import socket
         from unittest.mock import patch
