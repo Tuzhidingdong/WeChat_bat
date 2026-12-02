@@ -10,10 +10,13 @@ from unittest.mock import patch
 from scripts.global_worker_coordinator import CoordinatorError
 from scripts.parallel_launcher import (
     _filter_account_payload,
+    _ensure_coordinator_store_safe,
     _instance_environment,
     _resolve_account_selection,
     _run_children,
+    _seed_shared_editorial,
     _seed_shared_strategy,
+    _sync_shared_history_to_source,
     prepare_instance,
     validate_source_configuration,
 )
@@ -95,6 +98,7 @@ class ParallelConfigIsolationTests(unittest.TestCase):
             }),
             encoding="utf-8",
         )
+        (self.source / "data" / "analytics").mkdir(parents=True, exist_ok=True)
         (self.source / "data" / "analytics" / "topic_learning_state.json").write_text(
             json.dumps({
                 "migration_version": 1,
@@ -185,6 +189,34 @@ class ParallelConfigIsolationTests(unittest.TestCase):
         self.assertEqual(learning["tag_weights"], {"global": {"x": 1}})
         self.assertFalse((instance / "data" / "strategy" / "weekly_topic_plan.json").exists())
         self.assertFalse(database.is_relative_to(instance))
+
+    def test_shared_editorial_history_round_trips_with_legacy_single_account_data(self) -> None:
+        shared = self.base / "runtime" / "shared" / "editorial"
+        source_ledger = self.source / "data" / "editorial" / "history_ledger.json"
+        _seed_shared_editorial(self.source, shared)
+        shared_ledger = shared / "history_ledger.json"
+        self.assertEqual(
+            json.loads(shared_ledger.read_text(encoding="utf-8")),
+            json.loads(source_ledger.read_text(encoding="utf-8")),
+        )
+
+        shared_ledger.write_text(json.dumps({"records": [{"id": "parallel-entry"}]}), encoding="utf-8")
+        current = shared_ledger.stat().st_mtime_ns
+        os.utime(shared_ledger, ns=(current + 10_000_000, current + 10_000_000))
+        _sync_shared_history_to_source(self.source, shared)
+        self.assertEqual(
+            json.loads(source_ledger.read_text(encoding="utf-8")),
+            {"records": [{"id": "parallel-entry"}]},
+        )
+
+        source_ledger.write_text(json.dumps({"records": [{"id": "legacy-entry"}]}), encoding="utf-8")
+        current = source_ledger.stat().st_mtime_ns
+        os.utime(source_ledger, ns=(current + 20_000_000, current + 20_000_000))
+        _seed_shared_editorial(self.source, shared)
+        self.assertEqual(
+            json.loads(shared_ledger.read_text(encoding="utf-8")),
+            {"records": [{"id": "legacy-entry"}]},
+        )
 
     def test_weekly_strategy_is_seeded_shared_and_keeps_both_account_sections(self) -> None:
         shared_strategy = self.base / "runtime" / "shared" / "strategy"
@@ -278,6 +310,8 @@ class ParallelConfigIsolationTests(unittest.TestCase):
         self.assertEqual(env["WECHAT_PARALLEL_RUNTIME"], "1")
         self.assertEqual(env["WECHAT_PARALLEL_ACCOUNT_KEY"], "guoke_lowcarbon")
         self.assertEqual(env["WECHAT_PARALLEL_INSTANCE_ID"], "guoke-env-instance")
+        self.assertEqual(env["WECHAT_PARALLEL_MODEL_MAX_WORKERS"], "2")
+        self.assertEqual(env["WECHAT_PARALLEL_PROVIDER_MAX_WORKERS"], "2")
         self.assertEqual(env["PATH"], "synthetic-path")
 
     def test_single_account_selection_does_not_require_unselected_profile(self) -> None:
@@ -351,6 +385,26 @@ class ParallelConfigIsolationTests(unittest.TestCase):
         with self.assertRaises(CoordinatorError):
             validate_source_configuration(self.source, skip_collections=False)
 
+    def test_parallel_runtime_root_must_not_overlap_edge_profiles(self) -> None:
+        with self.assertRaises(CoordinatorError):
+            prepare_instance(
+                self.source,
+                self.guoke_profile / "parallel-runtime",
+                "guoke_lowcarbon",
+                self.base / "profile-overlap" / "coordinator.sqlite3",
+                self.base / "profile-overlap" / "editorial",
+            )
+
+    def test_parallel_runtime_root_must_not_be_an_ancestor_of_source_checkout(self) -> None:
+        with self.assertRaises(CoordinatorError):
+            prepare_instance(
+                self.source,
+                self.base,
+                "guoke_lowcarbon",
+                self.base / "coordinator.sqlite3",
+                self.base / "editorial",
+            )
+
     def test_validate_source_requires_real_restricted_agent_policy_files(self) -> None:
         from scripts.parallel_launcher import validate_source_configuration
         profiles = validate_source_configuration(self.source, skip_collections=False)
@@ -372,30 +426,19 @@ class ParallelConfigIsolationTests(unittest.TestCase):
         self.assertIn('"--resume-guoke-run"', ps1)
         self.assertIn('"--resume-research-run"', ps1)
 
-    def test_worker_job_and_supervisor_paths_carry_account_controller_and_pipeline_identity(self) -> None:
-        repo_root = Path(__file__).resolve().parents[1]
-        cli = (repo_root / "scripts" / "opencode_cli_runner.py").read_text(encoding="utf-8")
-        supervisor = (repo_root / "scripts" / "local_worker_supervisor.py").read_text(encoding="utf-8")
-        run = (repo_root / "scripts" / "run_autonomous.py").read_text(encoding="utf-8")
-        for field in (
-            'record["account_key"]',
-            'record["instance_id"]',
-            'record["controller_run_id"]',
-            'record["pipeline_run_id"]',
-            'record["runtime_root"]',
-        ):
-            self.assertIn(field, cli)
-        self.assertIn('os.environ["WECHAT_PARALLEL_CONTROLLER_RUN_ID"]', run)
-        self.assertIn('os.environ["WECHAT_PARALLEL_PIPELINE_RUN_ID"]', run)
-        for field in (
-            "account_key: str | None",
-            "instance_id: str | None",
-            "coordinator_lease_id: str | None",
-            "controller_run_id: str | None",
-            "pipeline_run_id: str | None",
-            "runtime_root: str | None",
-        ):
-            self.assertIn(field, supervisor)
+    def test_missing_global_database_never_reinitializes_existing_instance_state(self) -> None:
+        runtime_root = self.base / "deleted-coordinator-runtime"
+        instance_state = runtime_root / "instances" / "guoke_lowcarbon" / "data" / "runtime"
+        instance_state.mkdir(parents=True)
+        database = runtime_root / "shared" / "coordinator.sqlite3"
+        with self.assertRaises(CoordinatorError):
+            _ensure_coordinator_store_safe(database, runtime_root)
+
+    def test_missing_global_database_is_allowed_for_a_truly_new_runtime_root(self) -> None:
+        runtime_root = self.base / "fresh-coordinator-runtime"
+        database = runtime_root / "shared" / "coordinator.sqlite3"
+        _ensure_coordinator_store_safe(database, runtime_root)
+        self.assertFalse(database.exists())
 
     def test_instance_root_must_be_outside_source_checkout(self) -> None:
         with self.assertRaises(CoordinatorError):

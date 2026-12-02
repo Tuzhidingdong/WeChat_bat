@@ -2428,7 +2428,7 @@ class OpenCodeCLIClient:
         try:
             sup_res = run_supervised_cli_job(
                 state_dir=paths["record"].parent,
-                attempt_id=job_id,
+                attempt_id=str(record.get("attempt_id") or job_id),
                 job_id=job_id,
                 output_path=paths["events"],
                 command=command,

@@ -265,6 +265,12 @@ def spawn_detached_supervisor(
         cmd.extend(["--instance-id", str(instance_id)])
     if coordinator_lease_id:
         cmd.extend(["--coordinator-lease-id", str(coordinator_lease_id)])
+    if controller_run_id:
+        cmd.extend(["--controller-run-id", str(controller_run_id)])
+    if pipeline_run_id:
+        cmd.extend(["--pipeline-run-id", str(pipeline_run_id)])
+    if runtime_root:
+        cmd.extend(["--runtime-root", str(runtime_root)])
     cmd.extend(["--", *child_cmd])
     proc = subprocess.Popen(
         cmd,

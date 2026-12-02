@@ -39,7 +39,7 @@ The launcher copies the active source code and the two existing restricted Worke
 
 The two profile_dir values remain absolute external paths from the local config/accounts.json. The launcher verifies that both are present and non-overlapping. It does not copy, clean, recreate, or delete either Edge Profile or its cookies. The preflight still opens each configured profile in the existing authenticated headless-session verification path.
 
-The cross-account editorial history and active candidate reservations are deliberately shared: this preserves the repository's existing cross-account anti-duplicate rule. The weekly topic plan is a shared user-level strategy input because it has separate account-specific sections and explicit custom-topic account membership; the instances read only their own section. Topic-learning state is initialized separately in each instance with that account's learned weights. All Controller/Pipeline runs, Worker Job records, Supervisor sidecars, checkpoints, logs, caches, model-success preferences, analytics and reports remain per-instance.
+The cross-account editorial history and active candidate reservations are deliberately shared: this preserves the repository's existing cross-account anti-duplicate rule. Before starting, a newer legacy-checkout history ledger is synchronized into the shared directory; after the selected children reach terminal states, the shared ledger is synchronized back. Do not run the legacy single-account BATs concurrently with the parallel entrypoint because their local file locks are independent. The weekly topic plan is a shared user-level strategy input because it has separate account-specific sections and explicit custom-topic account membership; the instances read only their own section. Topic-learning state is initialized separately in each instance with that account's learned weights. All Controller/Pipeline runs, Worker Job records, Supervisor sidecars, checkpoints, logs, caches, model-success preferences, analytics and reports remain per-instance.
 
 Only the two existing restricted Worker Agent policy files are copied from .opencode/agents. The rest of .opencode, including machine/provider settings and credentials, is excluded from instance deployment.
 
@@ -115,7 +115,7 @@ To roll back:
 4. Stop using the parallel BAT. The original single-account BATs remain available and use the original checkout/runtime paths.
 5. Only after verifying that no process uses the parallel root, archive or remove the external parallel root. Do not delete the original checkout's data, logs, account config or Edge Profiles.
 
-If SQLite is unreadable/corrupt or a process identity cannot be verified, preserve the DB, Job record and Supervisor sidecar. Identify the exact process/Job and reconcile it first; do not delete the lease file or DB to force a restart.
+If the coordinator database is missing while either instance already contains runtime state, startup refuses to create a new empty DB. Restore the original database before resuming. If SQLite is unreadable/corrupt or a process identity cannot be verified, preserve the DB, Job record and Supervisor sidecar. Identify the exact process/Job and reconcile it first; do not delete the lease file or DB to force a restart.
 
 ## Automated verification and deployment boundary
 

@@ -1898,7 +1898,14 @@ def run_controller(
             if len(ordered_accounts) != 1:
                 raise RuntimeError("Parallel runtime instances must execute exactly one account.")
             from scripts.parallel_runtime import acquire_controller_lease
-            global_lease = acquire_controller_lease(ROOT, ordered_accounts[0])
+            global_lease = acquire_controller_lease(
+                ROOT,
+                ordered_accounts[0],
+                controller_run_id=str(manifest.get("controller_run_id") or ""),
+                pipeline_run_id=str(
+                    (manifest.get("accounts") or {}).get(ordered_accounts[0], {}).get("pipeline_run_id") or ""
+                ),
+            )
     except Exception:
         if global_lease is not None:
             from scripts.parallel_runtime import release_controller_lease

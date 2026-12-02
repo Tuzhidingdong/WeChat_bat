@@ -259,35 +259,43 @@ class GlobalWorkerCoordinatorTests(unittest.TestCase):
         )
         instance_root = Path(self.temp.name) / "instance"
         job_id = "cli-sidecar-guard"
+        attempt_id = "attempt-sidecar-guard"
         job_dir = instance_root / "data" / "runtime" / "opencode" / "cli_jobs" / job_id
         job_dir.mkdir(parents=True)
-        (job_dir / "job.json").write_text(json.dumps({
-            "job_id": job_id,
-            "state": "running",
-            "pid": None,
-            "supervisor_pid": None,
-            "process_start_token": None,
-        }), encoding="utf-8")
-        (job_dir / f"{job_id}.supervisor.json").write_text(json.dumps({
-            "job_id": job_id,
-            "attempt_id": job_id,
-            "supervisor_pid": 2222,
-            "supervisor_start_token": "supervisor-start-token",
-            "child_pid": None,
-            "child_start_token": None,
-            "local_state": "waiting",
-        }), encoding="utf-8")
         worker = self.coordinator.acquire_worker_lease(
             account_key="guoke_lowcarbon", instance_id="g-1", job_id=job_id,
             controller_lease_id=account.lease_id, instance_root=instance_root,
             pid=1111, start_token="controller-process-token",
         )
+        identity = {
+            "account_key": "guoke_lowcarbon",
+            "instance_id": "g-1",
+            "controller_lease_id": account.lease_id,
+            "coordinator_lease_id": worker.lease_id,
+            "controller_run_id": None,
+            "pipeline_run_id": None,
+            "runtime_root": str(instance_root),
+        }
+        (job_dir / "job.json").write_text(json.dumps({
+            "job_id": job_id, "attempt_id": attempt_id,
+            "state": "running", "pid": 1111,
+            "process_start_token": "controller-process-token",
+            **identity,
+        }), encoding="utf-8")
+        (job_dir / f"{attempt_id}.supervisor.json").write_text(json.dumps({
+            "job_id": job_id,
+            "attempt_id": attempt_id,
+            "supervisor_pid": 2222,
+            "supervisor_start_token": "supervisor-start-token",
+            "child_pid": None,
+            "child_start_token": None,
+            "local_state": "waiting",
+            **identity,
+        }), encoding="utf-8")
         from unittest.mock import patch
         from scripts import global_worker_coordinator as module
 
         def fake_state(host, pid, token):
-            if int(pid) == 1111 and token == "controller-process-token":
-                return "dead"
             if int(pid) == 2222 and token == "supervisor-start-token":
                 return "alive"
             return "dead"
@@ -305,24 +313,39 @@ class GlobalWorkerCoordinatorTests(unittest.TestCase):
         )
         instance_root = Path(self.temp.name) / "active-instance"
         job_id = "job-active"
+        attempt_id = "attempt-active-2"
         job_dir = instance_root / "data" / "runtime" / "opencode" / "cli_jobs" / job_id
         job_dir.mkdir(parents=True)
-        (job_dir / "job.json").write_text(json.dumps({
-            "job_id": job_id, "state": "running", "pid": None,
-            "supervisor_pid": None, "process_start_token": None,
-        }), encoding="utf-8")
-        (job_dir / f"{job_id}.supervisor.json").write_text(json.dumps({
-            "job_id": job_id,
-            "attempt_id": job_id,
-            "supervisor_pid": 2222,
-            "supervisor_start_token": "supervisor-token",
-            "child_pid": 3333,
-            "child_start_token": "child-token",
-        }), encoding="utf-8")
         worker = self.coordinator.acquire_worker_lease(
             account_key="guoke_lowcarbon", instance_id="g-1", job_id=job_id,
             controller_lease_id=account.lease_id, instance_root=instance_root,
         )
+        identity = {
+            "account_key": "guoke_lowcarbon",
+            "instance_id": "g-1",
+            "controller_lease_id": account.lease_id,
+            "coordinator_lease_id": worker.lease_id,
+            "controller_run_id": None,
+            "pipeline_run_id": None,
+            "runtime_root": str(instance_root),
+        }
+        (job_dir / "job.json").write_text(json.dumps({
+            "job_id": job_id,
+            "attempt_id": attempt_id,
+            "state": "running",
+            "pid": None,
+            "process_start_token": None,
+            **identity,
+        }), encoding="utf-8")
+        (job_dir / f"{attempt_id}.supervisor.json").write_text(json.dumps({
+            "job_id": job_id,
+            "attempt_id": attempt_id,
+            "supervisor_pid": 2222,
+            "supervisor_start_token": "supervisor-token",
+            "child_pid": 3333,
+            "child_start_token": "child-token",
+            **identity,
+        }), encoding="utf-8")
         from unittest.mock import patch
         from scripts.global_worker_coordinator import LeaseBusy
 
@@ -333,6 +356,23 @@ class GlobalWorkerCoordinatorTests(unittest.TestCase):
                 )
 
         with patch("scripts.global_worker_coordinator._process_state", return_value="dead"):
+            from scripts.global_worker_coordinator import _job_child_process_state
+            expected = {
+                "account_key": "guoke_lowcarbon",
+                "instance_id": "g-1",
+                "controller_lease_id": account.lease_id,
+                "controller_run_id": None,
+                "pipeline_run_id": None,
+                "coordinator_lease_id": worker.lease_id,
+                "runtime_root": str(instance_root),
+            }
+            helper_state = _job_child_process_state(
+                instance_root, job_id, worker.owner_host, expected
+            )
+            self.assertEqual(
+                helper_state, "dead",
+                f"Expected matching Job/Supervisor records with exited processes, got {helper_state}",
+            )
             self.coordinator.release_lease(
                 worker.lease_id, account_key="guoke_lowcarbon", instance_id="g-1",
                 controller_lease_id=account.lease_id,
@@ -365,14 +405,26 @@ class GlobalWorkerCoordinatorTests(unittest.TestCase):
         job_id = "cli-missing-sidecar"
         job_dir = instance_root / "data" / "runtime" / "opencode" / "cli_jobs" / job_id
         job_dir.mkdir(parents=True)
-        (job_dir / "job.json").write_text(
-            json.dumps({"job_id": job_id, "state": "running", "pid": None, "start_failed": False}),
-            encoding="utf-8",
-        )
         worker = self.coordinator.acquire_worker_lease(
             account_key="guoke_lowcarbon", instance_id="g-1", job_id=job_id,
             controller_lease_id=account.lease_id, instance_root=instance_root,
             pid=1111, start_token="controller-process-token",
+        )
+        (job_dir / "job.json").write_text(
+            json.dumps({
+                "job_id": job_id,
+                "attempt_id": "attempt-missing-sidecar",
+                "state": "running",
+                "pid": 1111,
+                "process_start_token": "controller-process-token",
+                "start_failed": False,
+                "account_key": "guoke_lowcarbon",
+                "instance_id": "g-1",
+                "controller_lease_id": account.lease_id,
+                "coordinator_lease_id": worker.lease_id,
+                "runtime_root": str(instance_root),
+            }),
+            encoding="utf-8",
         )
         from unittest.mock import patch
         from scripts.global_worker_coordinator import LeaseBusy
@@ -398,6 +450,61 @@ class GlobalWorkerCoordinatorTests(unittest.TestCase):
         self.assertTrue(all(token for token in observed))
         self.assertEqual(observed[0], observed[1])
         self.assertEqual(observed[0], observed[2])
+
+    def test_worker_sidecar_must_match_controller_pipeline_and_attempt_id(self) -> None:
+        account = self.coordinator.acquire_account_lease(
+            account_key="guoke_lowcarbon", instance_id="g-sidecar",
+            controller_run_id="controller-1", pipeline_run_id="pipeline-1",
+        )
+        instance_root = Path(self.temp.name) / "identity-sidecar-instance"
+        job_id = "cli-job-identity"
+        attempt_id = "attempt-id-not-job-id"
+        job_dir = instance_root / "data" / "runtime" / "opencode" / "cli_jobs" / job_id
+        job_dir.mkdir(parents=True)
+        worker = self.coordinator.acquire_worker_lease(
+            account_key="guoke_lowcarbon", instance_id="g-sidecar", job_id=job_id,
+            controller_lease_id=account.lease_id, instance_root=instance_root,
+            controller_run_id="controller-1", pipeline_run_id="pipeline-1",
+            pid=1111, start_token="worker-start",
+        )
+        identity = {
+            "account_key": "guoke_lowcarbon", "instance_id": "g-sidecar",
+            "controller_lease_id": account.lease_id, "coordinator_lease_id": worker.lease_id,
+            "controller_run_id": "controller-1", "pipeline_run_id": "pipeline-1",
+            "runtime_root": str(instance_root),
+        }
+        (job_dir / "job.json").write_text(json.dumps({
+            "job_id": job_id, "attempt_id": attempt_id, "state": "running",
+            "pid": 1111, "process_start_token": "worker-start", **identity,
+        }), encoding="utf-8")
+        sidecar = {
+            "job_id": job_id, "attempt_id": attempt_id,
+            "supervisor_pid": 2222, "supervisor_start_token": "sup-start",
+            "child_pid": 3333, "child_start_token": "child-start", **identity,
+        }
+        sidecar["pipeline_run_id"] = "wrong-pipeline"
+        sidecar_path = job_dir / f"{attempt_id}.supervisor.json"
+        sidecar_path.write_text(json.dumps(sidecar), encoding="utf-8")
+        from unittest.mock import patch
+        from scripts.global_worker_coordinator import _job_child_process_state
+
+        expected = {
+            "account_key": "guoke_lowcarbon", "instance_id": "g-sidecar",
+            "controller_lease_id": account.lease_id, "coordinator_lease_id": worker.lease_id,
+            "controller_run_id": "controller-1", "pipeline_run_id": "pipeline-1",
+            "runtime_root": str(instance_root),
+        }
+        with patch("scripts.global_worker_coordinator._process_state", return_value="dead"):
+            self.assertEqual(
+                _job_child_process_state(instance_root, job_id, worker.owner_host, expected),
+                "unknown",
+            )
+            sidecar["pipeline_run_id"] = "pipeline-1"
+            sidecar_path.write_text(json.dumps(sidecar), encoding="utf-8")
+            self.assertEqual(
+                _job_child_process_state(instance_root, job_id, worker.owner_host, expected),
+                "dead",
+            )
 
     def test_windows_process_identity_uses_prefixed_creation_time_and_exit_state(self) -> None:
         import ctypes

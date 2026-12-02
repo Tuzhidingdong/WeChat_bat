@@ -113,7 +113,13 @@ def coordinator_for(project_root: str | Path | None = None) -> tuple[ParallelIde
     return identity, coordinator
 
 
-def acquire_controller_lease(project_root: str | Path, account_key: str) -> tuple[GlobalWorkerCoordinator, ParallelIdentity, Lease] | None:
+def acquire_controller_lease(
+    project_root: str | Path,
+    account_key: str,
+    *,
+    controller_run_id: str | None = None,
+    pipeline_run_id: str | None = None,
+) -> tuple[GlobalWorkerCoordinator, ParallelIdentity, Lease] | None:
     pair = coordinator_for(project_root)
     if pair is None:
         return None
@@ -127,6 +133,8 @@ def acquire_controller_lease(project_root: str | Path, account_key: str) -> tupl
         instance_id=identity.instance_id,
         pid=os.getpid(),
         start_token=process_start_token(os.getpid()),
+        controller_run_id=controller_run_id,
+        pipeline_run_id=pipeline_run_id,
     )
     os.environ["WECHAT_PARALLEL_ACCOUNT_LEASE_ID"] = lease.lease_id
     _start_lease_heartbeat(coordinator, lease.lease_id)
@@ -242,6 +250,8 @@ def reserve_parallel_worker(
                 instance_root=identity.instance_root,
                 model_id=model_id,
                 role=role,
+                controller_run_id=os.environ.get("WECHAT_PARALLEL_CONTROLLER_RUN_ID"),
+                pipeline_run_id=os.environ.get("WECHAT_PARALLEL_PIPELINE_RUN_ID"),
             )
             return coordinator, identity, lease
         except Exception as exc:
