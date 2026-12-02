@@ -1,0 +1,34 @@
+# Secrets and machine-local credentials
+.env
+.env.*
+!.env.example
+config/accounts.json
+config/browser.json
+config/edge_cdp.json
+config/schedule.json
+config/opencode_models_policy.json
+config/vpn_heartbeat.json
+config/windows_runtime.json
+
+# Browser sessions, runtime data and generated work
+data/
+work/
+logs/
+scratch/
+.playwright-profile/
+*.log
+*.png
+*.html
+*.txt
+
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.coverage
+htmlcov/
+.venv/
+venv/
+dist/
+build/
+*.egg-info/
