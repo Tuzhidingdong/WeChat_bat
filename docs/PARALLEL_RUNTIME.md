@@ -68,10 +68,10 @@ Useful switches (PowerShell parameter syntax):
     # Print redacted coordinator/lease/capacity/cooldown/budget status
     .\scripts\Run_WeChat_Drafts_Parallel.ps1 -Status
 
-    # Non-interactive invocation only after the operator has reviewed both preflight reports
+    # Non-interactive invocation only after the operator has reviewed all selected preflight reports
     .\Run_WeChat_Drafts_Parallel.bat -Confirm
 
--Confirm bypasses the interactive YES prompt; it does not bypass either preflight. Prefer the interactive prompt for ordinary desktop use.
+-Confirm bypasses the interactive YES prompt; it does not bypass any selected-account preflight. Prefer the interactive prompt for ordinary desktop use.
 
 When no explicit resume ID is supplied, each selected instance uses the existing exact-account recoverable-run discovery within its own instance root. Explicit resume validates the account, instance ID, runtime root, Controller target account, and Pipeline mapping. A Guoke run cannot be resumed from Research and vice versa. Completed runs are not replayed. The existing single-account BATs retain their original behavior, but do not run them while the parallel runtime is active: those legacy entrypoints do not use the isolated instance's global lease.
 
@@ -109,7 +109,7 @@ The launcher refreshes the code copy only after the shared coordinator reports n
 
 To roll back:
 
-1. Stop starting new parallel runs. Let both account processes reach a terminal result, or stop them through the existing controller recovery/cancellation path.
+1. Stop starting new parallel runs. Let every selected account process reach a terminal result, or stop it through the existing controller recovery/cancellation path.
 2. Run Run_WeChat_Drafts_Parallel.ps1 -Status and confirm there are no active controller or Worker leases. An unknown lease is not safe to delete by age.
 3. Back up the external shared directory and each instance's data and logs directories.
 4. Stop using the parallel BAT. The original single-account BATs remain available and use the original checkout/runtime paths.
