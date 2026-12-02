@@ -370,4 +370,4 @@ jobs:
       - name: Install test dependencies
         run: python -m pip install --upgrade pip "pytest>=8,<9" "requests>=2.31,<3" "playwright>=1.45,<2" "Pillow>=10,<13" "PyMuPDF>=1.24,<2"
       - name: Execute Windows BAT and parallel runtime integration tests
-        run: python -m pytest -q -ra tests/test_issue57_explicit_research_resume.py tests/test_global_worker_coordinator.py tests/test_parallel_launcher.py
+        run: python -m pytest -q -ra tests/test_issue57_explicit_research_resume.py tests/test_windows_launcher.py tests/test_global_worker_coordinator.py tests/test_parallel_launcher.py

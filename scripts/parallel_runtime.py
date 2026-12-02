@@ -235,15 +235,13 @@ def reserve_parallel_worker(
                 controller_lease_id=controller_lease_id,
                 global_limit=int(os.environ.get("WECHAT_PARALLEL_GLOBAL_MAX_WORKERS", "2")),
                 account_limit=int(os.environ.get("WECHAT_PARALLEL_ACCOUNT_MAX_WORKERS", "1")),
+                model_limit=int(os.environ.get("WECHAT_PARALLEL_MODEL_MAX_WORKERS", "2")),
+                provider_limit=int(os.environ.get("WECHAT_PARALLEL_PROVIDER_MAX_WORKERS", "2")),
                 pid=os.getpid(),
                 start_token=process_start_token(os.getpid()),
                 instance_root=identity.instance_root,
                 model_id=model_id,
                 role=role,
-                controller_run_id=os.environ.get("WECHAT_PARALLEL_CONTROLLER_RUN_ID"),
-                pipeline_run_id=os.environ.get("WECHAT_PARALLEL_PIPELINE_RUN_ID"),
-                model_limit=int(os.environ.get("WECHAT_PARALLEL_MODEL_MAX_WORKERS", "2")),
-                provider_limit=int(os.environ.get("WECHAT_PARALLEL_PROVIDER_MAX_WORKERS", "2")),
             )
             return coordinator, identity, lease
         except Exception as exc:
@@ -317,6 +315,45 @@ def reserve_parallel_budget(
         account_daily_limit_usd=float(os.environ.get("WECHAT_PARALLEL_ACCOUNT_DAILY_BUDGET_USD", "0")),
         global_daily_limit_usd=float(os.environ.get("WECHAT_PARALLEL_GLOBAL_DAILY_BUDGET_USD", "0")),
     )
+
+
+def reserve_parallel_request(
+    *,
+    model_id: str,
+    role: str,
+    payload_chars: int,
+    estimated_tokens: int,
+) -> tuple[float, int]:
+    pair = coordinator_for()
+    if pair is None:
+        return 0.0, 0
+    identity, coordinator = pair
+    return coordinator.reserve_request(
+        account_key=identity.account_key,
+        instance_id=identity.instance_id,
+        model_id=model_id,
+        role=role,
+        payload_chars=payload_chars,
+        estimated_tokens=estimated_tokens,
+        global_rpm=int(os.environ.get("WECHAT_PARALLEL_GLOBAL_MAX_RPM", "3")),
+        global_tpm=int(os.environ.get("WECHAT_PARALLEL_GLOBAL_MAX_TPM", "1600000")),
+        account_rpm=int(os.environ.get("WECHAT_PARALLEL_ACCOUNT_MAX_RPM", "3")),
+        account_tpm=int(os.environ.get("WECHAT_PARALLEL_ACCOUNT_MAX_TPM", "1600000")),
+        model_rpm=int(os.environ.get("WECHAT_WORKER_MODEL_MAX_RPM", "3")),
+        model_tpm=int(os.environ.get("WECHAT_WORKER_MODEL_MAX_TPM", "1600000")),
+        provider_rpm=int(os.environ.get("WECHAT_PARALLEL_PROVIDER_MAX_RPM", "3")),
+        provider_tpm=int(os.environ.get("WECHAT_PARALLEL_PROVIDER_MAX_TPM", "1600000")),
+        min_interval_seconds=float(os.environ.get("WECHAT_WORKER_DISPATCH_INTERVAL", "15.0")),
+        timeout_seconds=float(os.environ.get("WECHAT_PARALLEL_DISPATCH_WAIT_TIMEOUT", "3600")),
+    )
+
+
+def reconcile_parallel_request(event_id: int, actual_tokens: int) -> None:
+    pair = coordinator_for()
+    if pair is None:
+        raise CoordinatorError("Request usage reconciliation was requested outside parallel mode.")
+    _identity, coordinator = pair
+    coordinator.reconcile_request(int(event_id), int(actual_tokens))
 
 
 def shared_parallel_cooldown(model_id: str) -> tuple[float, str]:

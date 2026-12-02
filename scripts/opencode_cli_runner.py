@@ -2309,8 +2309,6 @@ class OpenCodeCLIClient:
             "engine": "opencode_cli",
             "job_id": job_id,
             "account_key": os.environ.get("WECHAT_PARALLEL_ACCOUNT_KEY") if os.environ.get("WECHAT_PARALLEL_RUNTIME") == "1" else None,
-            "controller_run_id": os.environ.get("WECHAT_PARALLEL_CONTROLLER_RUN_ID") if os.environ.get("WECHAT_PARALLEL_RUNTIME") == "1" else None,
-            "pipeline_run_id": os.environ.get("WECHAT_PARALLEL_PIPELINE_RUN_ID") if os.environ.get("WECHAT_PARALLEL_RUNTIME") == "1" else None,
             "instance_id": None,
             "coordinator_lease_id": None,
             "controller_lease_id": None,
@@ -2386,12 +2384,6 @@ class OpenCodeCLIClient:
             parallel_lease = reserve_parallel_worker(
                 project_root=root, job_id=job_id, model_id=str(model_id), role=str(role),
             )
-            if parallel_lease is not None:
-                record["instance_id"] = parallel_lease[1].instance_id
-                record["coordinator_lease_id"] = parallel_lease[2].lease_id
-                record["controller_lease_id"] = parallel_lease[2].controller_lease_id
-                record["owner_host"] = parallel_lease[2].owner_host
-                _atomic_json(paths["record"], record)
             try:
                 pricing_rows = auth_context.get("allowed_model_pricing", []) if isinstance(auth_context, dict) else []
                 matching_price = next(
@@ -2410,6 +2402,16 @@ class OpenCodeCLIClient:
                 reserve_parallel_budget(
                     parallel_lease, job_id=job_id, estimated_cost_usd=estimated_cost,
                 )
+                if parallel_lease is not None:
+                    record["account_key"] = parallel_lease[1].account_key
+                    record["instance_id"] = parallel_lease[1].instance_id
+                    record["runtime_root"] = str(parallel_lease[1].instance_root)
+                    record["controller_run_id"] = os.environ.get("WECHAT_PARALLEL_CONTROLLER_RUN_ID") or None
+                    record["pipeline_run_id"] = os.environ.get("WECHAT_PARALLEL_PIPELINE_RUN_ID") or None
+                    record["coordinator_lease_id"] = parallel_lease[2].lease_id
+                    record["controller_lease_id"] = parallel_lease[2].controller_lease_id
+                    record["owner_host"] = parallel_lease[2].owner_host
+                    _atomic_json(paths["record"], record)
             except Exception as exc:
                 record["state"] = "failed"
                 record["finished_at"] = _now()
@@ -2438,6 +2440,7 @@ class OpenCodeCLIClient:
                 coordinator_lease_id=record.get("coordinator_lease_id"),
                 controller_run_id=record.get("controller_run_id"),
                 pipeline_run_id=record.get("pipeline_run_id"),
+                runtime_root=record.get("runtime_root"),
             )
             process = None
             record["supervisor_pid"] = sup_res.get("supervisor_pid")
@@ -2934,6 +2937,7 @@ def run_supervised_cli_job(
     coordinator_lease_id: str | None = None,
     controller_run_id: str | None = None,
     pipeline_run_id: str | None = None,
+    runtime_root: str | None = None,
 ) -> dict[str, Any]:
     """Dispatch or reconnect to a detached LocalWorkerSupervisor owning the CLI subprocess."""
     from scripts.local_worker_supervisor import LocalWorkerSupervisor, spawn_detached_supervisor
@@ -2965,6 +2969,7 @@ def run_supervised_cli_job(
         coordinator_lease_id=coordinator_lease_id,
         controller_run_id=controller_run_id,
         pipeline_run_id=pipeline_run_id,
+        runtime_root=runtime_root,
     )
     return {
         "dispatched": True,

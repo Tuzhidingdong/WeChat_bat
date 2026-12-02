@@ -144,9 +144,7 @@ def _process_state(host: str, pid: int, token: str) -> str:
                 )
                 if not ok:
                     return "unknown"
-                if int(exit_time.value) != 0:
-                    return "dead"
-                observed = f"windows:{int(creation.value)}"
+                observed = str(int(creation.value))
             finally:
                 kernel32.CloseHandle(handle)
         except Exception:
@@ -171,44 +169,17 @@ def _process_state(host: str, pid: int, token: str) -> str:
     return "alive"
 
 
-def _job_child_process_state(
-    instance_root: str | Path,
-    job_id: str,
-    host: str,
-    expected_identity: dict[str, Any] | None = None,
-) -> str:
-    """Prove that this exact account/instance/run Job's Supervisor and CLI child have exited."""
+def _job_child_process_state(instance_root: str | Path, job_id: str, host: str) -> str:
+    """Resolve the detached Supervisor and CLI process from instance-local Job/sidecar records."""
     if not str(instance_root or "").strip() or not str(job_id or "").strip():
         return "unknown"
-    expected = expected_identity or {}
-    identity_keys = (
-        "account_key",
-        "instance_id",
-        "controller_lease_id",
-        "controller_run_id",
-        "pipeline_run_id",
-        "coordinator_lease_id",
-    )
-
-    def identity_matches(payload: dict[str, Any]) -> bool:
-        for key in identity_keys:
-            value = expected.get(key)
-            if value is not None and str(value).strip():
-                if str(payload.get(key) or "") != str(value):
-                    return False
-        return True
-
     job_dir = Path(instance_root) / "data" / "runtime" / "opencode" / "cli_jobs" / str(job_id)
     observed: list[str] = []
     job_record = job_dir / "job.json"
     if job_record.is_file():
         try:
             record = json.loads(job_record.read_text(encoding="utf-8"))
-            if (
-                not isinstance(record, dict)
-                or record.get("job_id") != str(job_id)
-                or not identity_matches(record)
-            ):
+            if not isinstance(record, dict) or record.get("job_id") != str(job_id):
                 return "unknown"
             for pid_key, token_key in (
                 ("supervisor_pid", "process_start_token"),
@@ -224,41 +195,46 @@ def _job_child_process_state(
             return "unknown"
 
     # The detached Supervisor sidecar is persisted by the child process itself.
-    # It closes the crash window after Popen but before the Controller records ownership.
+    # It closes the narrow crash window after Popen but before the Controller
+    # records supervisor_pid/process_start_token in job.json.
     sidecar = job_dir / f"{job_id}.supervisor.json"
     if not sidecar.is_file():
+        # Only a recorded Popen failure proves that no detached process was created.
+        if job_record.is_file():
+            try:
+                record = json.loads(job_record.read_text(encoding="utf-8"))
+                if isinstance(record, dict) and record.get("job_id") == str(job_id) and record.get("start_failed") is True:
+                    return "dead"
+            except Exception:
+                pass
         return "unknown"
-    try:
-        state = json.loads(sidecar.read_text(encoding="utf-8"))
-        if (
-            not isinstance(state, dict)
-            or not identity_matches(state)
-            or (
-                str(state.get("job_id") or "") != str(job_id)
-                and str(state.get("attempt_id") or "") != str(job_id)
-            )
-        ):
+    if sidecar.is_file():
+        try:
+            state = json.loads(sidecar.read_text(encoding="utf-8"))
+            if not isinstance(state, dict) or str(state.get("job_id") or "") != str(job_id):
+                # Older sidecars may omit job_id; attempt_id is the chunk/job identity.
+                if not isinstance(state, dict) or str(state.get("attempt_id") or "") != str(job_id):
+                    return "unknown"
+            for pid_key, token_key in (
+                ("supervisor_pid", "supervisor_start_token"),
+                ("child_pid", "child_start_token"),
+            ):
+                pid = int(state.get(pid_key) or 0)
+                token = str(state.get(token_key) or "")
+                if pid > 0 and token:
+                    observed.append(_process_state(host, pid, token))
+        except Exception:
             return "unknown"
-        for pid_key, token_key in (
-            ("supervisor_pid", "supervisor_start_token"),
-            ("child_pid", "child_start_token"),
-        ):
-            pid = int(state.get(pid_key) or 0)
-            token = str(state.get(token_key) or "")
-            if pid > 0:
-                observed.append(_process_state(host, pid, token) if token else "unknown")
-    except Exception:
-        return "unknown"
 
-    if any(value == "alive" for value in observed):
+    if any(state == "alive" for state in observed):
         return "alive"
-    if not observed or any(value == "unknown" for value in observed):
+    if not observed or any(state == "unknown" for state in observed):
         return "unknown"
     return "dead"
 
 
 class GlobalWorkerCoordinator:
-    SCHEMA_VERSION = 4
+    SCHEMA_VERSION = 3
 
     def __init__(self, database: str | Path, *, busy_timeout_seconds: float = 10.0):
         self.database = Path(database).expanduser().resolve()
@@ -289,8 +265,6 @@ class GlobalWorkerCoordinator:
                         process_start_token TEXT NOT NULL,
                         controller_lease_id TEXT,
                         instance_root TEXT,
-                        controller_run_id TEXT,
-                        pipeline_run_id TEXT,
                         model_id TEXT,
                         provider_id TEXT,
                         role TEXT,
@@ -343,8 +317,6 @@ class GlobalWorkerCoordinator:
                 }
                 for column, declaration in (
                     ("instance_root", "TEXT"),
-                    ("controller_run_id", "TEXT"),
-                    ("pipeline_run_id", "TEXT"),
                     ("model_id", "TEXT"),
                     ("provider_id", "TEXT"),
                     ("role", "TEXT"),
@@ -413,18 +385,11 @@ class GlobalWorkerCoordinator:
                     str(row["instance_root"] or ""),
                     str(row["job_id"] or ""),
                     str(row["owner_host"]),
-                    {
-                        "account_key": row["account_key"],
-                        "instance_id": row["instance_id"],
-                        "controller_lease_id": row["controller_lease_id"],
-                        "controller_run_id": row["controller_run_id"],
-                        "pipeline_run_id": row["pipeline_run_id"],
-                        "coordinator_lease_id": row["lease_id"],
-                    },
                 )
             if state == "dead" and row["lease_type"] == "account":
                 children = conn.execute(
-                    "SELECT * FROM leases WHERE lease_type='worker' AND controller_lease_id=?",
+                    "SELECT owner_host,owner_pid,process_start_token,instance_root,job_id "
+                    "FROM leases WHERE lease_type='worker' AND controller_lease_id=?",
                     (row["lease_id"],),
                 ).fetchall()
                 child_states = []
@@ -439,14 +404,6 @@ class GlobalWorkerCoordinator:
                             str(child["instance_root"] or ""),
                             str(child["job_id"] or ""),
                             str(child["owner_host"]),
-                            {
-                                "account_key": child["account_key"],
-                                "instance_id": child["instance_id"],
-                                "controller_lease_id": child["controller_lease_id"],
-                                "controller_run_id": child["controller_run_id"],
-                                "pipeline_run_id": child["pipeline_run_id"],
-                                "coordinator_lease_id": child["lease_id"],
-                            },
                         )
                     child_states.append(child_state)
                 if any(child_state != "dead" for child_state in child_states):
@@ -462,8 +419,6 @@ class GlobalWorkerCoordinator:
         pid: int | None = None,
         start_token: str | None = None,
         ttl_seconds: float = 90.0,
-        controller_run_id: str | None = None,
-        pipeline_run_id: str | None = None,
     ) -> Lease:
         owner_pid = int(pid or os.getpid())
         owner_token = start_token or process_start_token(owner_pid)
@@ -486,15 +441,12 @@ class GlobalWorkerCoordinator:
                 conn.execute(
                     """INSERT INTO leases
                     (lease_id,lease_type,account_key,instance_id,job_id,owner_host,owner_pid,
-                     process_start_token,controller_lease_id,instance_root,controller_run_id,pipeline_run_id,
-                     model_id,provider_id,role,created_at,heartbeat_at,expires_at)
-                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                     process_start_token,controller_lease_id,instance_root,model_id,provider_id,role,
+                     created_at,heartbeat_at,expires_at)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (
                         lease_id, "account", account_key, instance_id, None,
                         socket.gethostname(), owner_pid, str(owner_token), None, None,
-                        str(controller_run_id or "") or None,
-                        str(pipeline_run_id or "") or None,
-                        None, None, None,
                         now, now, now + max(10.0, float(ttl_seconds)),
                     ),
                 )
@@ -514,23 +466,23 @@ class GlobalWorkerCoordinator:
         controller_lease_id: str,
         global_limit: int = 2,
         account_limit: int = 1,
+        model_limit: int = 2,
+        provider_limit: int = 2,
         pid: int | None = None,
         start_token: str | None = None,
         ttl_seconds: float = 120.0,
         instance_root: str | Path | None = None,
         model_id: str | None = None,
         role: str | None = None,
-        controller_run_id: str | None = None,
-        pipeline_run_id: str | None = None,
-        model_limit: int = 2,
-        provider_limit: int = 2,
     ) -> Lease:
         owner_pid = int(pid or os.getpid())
         owner_token = start_token or process_start_token(owner_pid)
         if not all((account_key, instance_id, job_id, controller_lease_id, owner_token)):
             raise CoordinatorError("Worker lease requires complete account, instance, job and process identity.")
-        if any(limit < 1 for limit in (global_limit, account_limit, model_limit, provider_limit)):
-            raise DispatchDenied("Global/account/model/provider Worker concurrency limits must all be positive.")
+        if min(global_limit, account_limit, model_limit, provider_limit) < 1:
+            raise DispatchDenied("Global, account, model and Provider Worker limits must all be positive.")
+        model_key = str(model_id or "").strip()
+        provider_key = model_key.split("/", 1)[0].strip().lower() if "/" in model_key else ""
         now = time.time()
         lease_id = uuid.uuid4().hex
         try:
@@ -559,33 +511,30 @@ class GlobalWorkerCoordinator:
                     raise LeaseBusy(f"Global Worker capacity reached ({global_limit}).")
                 if int(counts["account_total"] or 0) >= account_limit:
                     raise LeaseBusy(f"Worker capacity for account {account_key} reached ({account_limit}).")
-                if model_id:
-                    model_count = conn.execute(
+                if model_key:
+                    model_total = conn.execute(
                         "SELECT COUNT(*) FROM leases WHERE lease_type='worker' AND model_id=?",
-                        (str(model_id),),
+                        (model_key,),
                     ).fetchone()[0]
-                    if int(model_count or 0) >= model_limit:
-                        raise LeaseBusy(f"Worker capacity for model {model_id} reached ({model_limit}).")
-                provider_id = str(model_id or "").split("/", 1)[0].strip().lower()
-                if provider_id:
-                    provider_count = conn.execute(
+                    if int(model_total or 0) >= model_limit:
+                        raise LeaseBusy(f"Worker capacity for model {model_key} reached ({model_limit}).")
+                if provider_key:
+                    provider_total = conn.execute(
                         "SELECT COUNT(*) FROM leases WHERE lease_type='worker' AND provider_id=?",
-                        (provider_id,),
+                        (provider_key,),
                     ).fetchone()[0]
-                    if int(provider_count or 0) >= provider_limit:
-                        raise LeaseBusy(f"Worker capacity for Provider {provider_id} reached ({provider_limit}).")
+                    if int(provider_total or 0) >= provider_limit:
+                        raise LeaseBusy(f"Worker capacity for Provider {provider_key} reached ({provider_limit}).")
                 conn.execute(
                     """INSERT INTO leases
                     (lease_id,lease_type,account_key,instance_id,job_id,owner_host,owner_pid,
-                     process_start_token,controller_lease_id,instance_root,controller_run_id,pipeline_run_id,
-                     model_id,provider_id,role,created_at,heartbeat_at,expires_at)
-                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                     process_start_token,controller_lease_id,instance_root,model_id,provider_id,role,
+                     created_at,heartbeat_at,expires_at)
+                    VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                     (
                         lease_id, "worker", account_key, instance_id, job_id,
                         socket.gethostname(), owner_pid, str(owner_token), controller_lease_id,
                         str(Path(instance_root).resolve()) if instance_root else None,
-                        str(controller_run_id or "") or None,
-                        str(pipeline_run_id or "") or None,
                         str(model_id or "") or None,
                         str(model_id or "").split("/", 1)[0].strip().lower() or None,
                         str(role or "") or None,
@@ -640,15 +589,7 @@ class GlobalWorkerCoordinator:
                 if not controller_lease_id or row["controller_lease_id"] != controller_lease_id:
                     raise CoordinatorError("Worker lease release lacks its owning controller lease identity.")
                 job_state = _job_child_process_state(
-                    str(row["instance_root"] or ""), str(row["job_id"] or ""), str(row["owner_host"]),
-                    {
-                        "account_key": row["account_key"],
-                        "instance_id": row["instance_id"],
-                        "controller_lease_id": row["controller_lease_id"],
-                        "controller_run_id": row["controller_run_id"],
-                        "pipeline_run_id": row["pipeline_run_id"],
-                        "coordinator_lease_id": row["lease_id"],
-                    },
+                    str(row["instance_root"] or ""), str(row["job_id"] or ""), str(row["owner_host"])
                 )
                 if job_state != "dead":
                     raise LeaseBusy(
@@ -656,7 +597,8 @@ class GlobalWorkerCoordinator:
                     )
             else:
                 children = conn.execute(
-                    "SELECT * FROM leases WHERE lease_type='worker' AND controller_lease_id=?",
+                    "SELECT lease_id,owner_host,owner_pid,process_start_token,instance_root,job_id "
+                    "FROM leases WHERE lease_type='worker' AND controller_lease_id=?",
                     (lease_id,),
                 ).fetchall()
                 child_ids: list[str] = []
@@ -665,14 +607,6 @@ class GlobalWorkerCoordinator:
                         str(child["instance_root"] or ""),
                         str(child["job_id"] or ""),
                         str(child["owner_host"]),
-                        {
-                            "account_key": child["account_key"],
-                            "instance_id": child["instance_id"],
-                            "controller_lease_id": child["controller_lease_id"],
-                            "controller_run_id": child["controller_run_id"],
-                            "pipeline_run_id": child["pipeline_run_id"],
-                            "coordinator_lease_id": child["lease_id"],
-                        },
                     )
                     if job_state != "dead":
                         raise LeaseBusy(
@@ -819,17 +753,6 @@ class GlobalWorkerCoordinator:
     ) -> None:
         if scope_type not in {"model", "provider"} or not scope_key:
             raise ValueError("Cooldown scope must be model or provider with a non-empty key.")
-        raw_reason = str(reason or "").strip().upper()
-        if raw_reason == "EMPTY_OUTPUT":
-            safe_reason = "EMPTY_OUTPUT"
-        elif "429" in raw_reason:
-            safe_reason = "HTTP_429"
-        elif "RATE" in raw_reason and "LIMIT" in raw_reason:
-            safe_reason = "RATE_LIMIT"
-        elif "UNAVAILABLE" in raw_reason:
-            safe_reason = f"{scope_type.upper()}_UNAVAILABLE"
-        else:
-            safe_reason = "COOLDOWN_TRIGGERED"
         until = time.time() + max(0.0, float(seconds))
         now = time.time()
         with self._transaction() as conn:
@@ -838,7 +761,7 @@ class GlobalWorkerCoordinator:
                 VALUES(?,?,?,?,?) ON CONFLICT(scope_type,scope_key) DO UPDATE SET
                 until_ts=MAX(cooldowns.until_ts,excluded.until_ts),
                 reason=excluded.reason,updated_at=excluded.updated_at""",
-                (scope_type, scope_key, until, safe_reason, now),
+                (scope_type, scope_key, until, str(reason)[:240], now),
             )
 
     def reserve_budget(
@@ -901,7 +824,7 @@ class GlobalWorkerCoordinator:
             self._reap_proven_dead(conn)
             leases = [dict(row) for row in conn.execute(
                 "SELECT lease_id,lease_type,account_key,instance_id,job_id,owner_host,owner_pid,"
-                "controller_run_id,pipeline_run_id,model_id,provider_id,role,heartbeat_at,expires_at FROM leases "
+                "model_id,provider_id,role,heartbeat_at,expires_at FROM leases "
                 "ORDER BY lease_type,account_key,created_at"
             ).fetchall()]
             request_rows = conn.execute(

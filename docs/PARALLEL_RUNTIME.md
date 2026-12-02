@@ -37,9 +37,9 @@ The default external runtime root is %LOCALAPPDATA%\WeChatDraftParallel (overrid
 
 The launcher copies the active source code and the two existing restricted Worker Agent policy files to each instance. It excludes .git, local data, logs, environment files, .opencode machine/provider configuration, and all configured browser-profile directory trees. JSON configuration is filtered recursively to retain only the selected account. It copies only that account's native profile-card asset when collections are enabled.
 
-The two profile_dir values remain absolute external paths from the local config/accounts.json. The launcher verifies that every selected account's path exists. In the default two-account mode, both paths must be present and non-overlapping. It does not copy, clean, recreate, or delete either Edge Profile or its cookies. The preflight still opens each configured profile in the existing authenticated headless-session verification path.
+The two profile_dir values remain absolute external paths from the local config/accounts.json. The launcher verifies that both are present and non-overlapping. It does not copy, clean, recreate, or delete either Edge Profile or its cookies. The preflight still opens each configured profile in the existing authenticated headless-session verification path.
 
-The cross-account editorial history and active candidate reservations are deliberately shared: this preserves the repository's existing cross-account anti-duplicate rule. Before launch, a newer legacy-checkout history ledger is copied into the shared directory; after selected children reach terminal states, a newer shared history ledger is copied back to the legacy checkout. Do not run the legacy single-account BATs concurrently with the parallel entrypoint; their local file locks are separate. The weekly topic plan is a shared user-level strategy input because it has separate account-specific sections and explicit custom-topic account membership; the instances read only their own section. Topic-learning state is initialized separately in each instance with that account's learned weights. All Controller/Pipeline runs, Worker Job records, Supervisor sidecars, checkpoints, logs, caches, model-success preferences, analytics and reports remain per-instance.
+The cross-account editorial history and active candidate reservations are deliberately shared: this preserves the repository's existing cross-account anti-duplicate rule. The weekly topic plan is a shared user-level strategy input because it has separate account-specific sections and explicit custom-topic account membership; the instances read only their own section. Topic-learning state is initialized separately in each instance with that account's learned weights. All Controller/Pipeline runs, Worker Job records, Supervisor sidecars, checkpoints, logs, caches, model-success preferences, analytics and reports remain per-instance.
 
 Only the two existing restricted Worker Agent policy files are copied from .opencode/agents. The rest of .opencode, including machine/provider settings and credentials, is excluded from instance deployment.
 
@@ -48,7 +48,7 @@ Only the two existing restricted Worker Agent policy files are copied from .open
 1. Configure the existing Windows Python/OpenCode runtime with scripts/Initialize_WeChat_Drafts.ps1.
 2. Ensure local, gitignored config/accounts.json, config/browser.json, and (unless explicitly skipping collections) config/collections.json exist. Ensure the two existing restricted Worker Agent policy files are present under .opencode/agents. Never commit real credentials.
 3. Launch Run_WeChat_Drafts_Parallel.bat. By default it selects both accounts and starts them concurrently.
-4. The selected account instance(s) run isolated preflight checks. A failure in any selected account stops before Worker dispatch. Once all selected instances pass, type YES at the single manual confirmation prompt.
+4. Both selected account instances run isolated preflight checks. A failure in any selected account stops before Worker dispatch. Once all selected instances pass, type YES at the single manual confirmation prompt.
 5. The launcher starts the selected account launchers without waiting for one to finish first. Each child's console output is prefixed by account; process PID, instance ID, Controller Run ID, Pipeline Run ID, status and current stage are reported. A failure in one child does not terminate the other.
 
 Useful switches (PowerShell parameter syntax):
@@ -68,7 +68,7 @@ Useful switches (PowerShell parameter syntax):
     # Print redacted coordinator/lease/capacity/cooldown/budget status
     .\scripts\Run_WeChat_Drafts_Parallel.ps1 -Status
 
-    # Non-interactive invocation only after the operator has reviewed the selected preflight report(s)
+    # Non-interactive invocation only after the operator has reviewed both preflight reports
     .\Run_WeChat_Drafts_Parallel.bat -Confirm
 
 -Confirm bypasses the interactive YES prompt; it does not bypass either preflight. Prefer the interactive prompt for ordinary desktop use.
@@ -77,7 +77,7 @@ When no explicit resume ID is supplied, each selected instance uses the existing
 
 ## Shared coordinator policy
 
-The coordinator uses a local SQLite database in WAL mode and BEGIN IMMEDIATE transactions for lease, request-admission, cooldown, and budget mutations. Defaults are conservative and can be set with environment variables before launch:
+The coordinator uses a local SQLite database in WAL mode and BEGIN IMMEDIATE transactions for lease, request-admission, cooldown, and budget mutations. Worker leases enforce global, per-account, per-model and per-Provider active limits in the same transaction. Set WECHAT_PARALLEL_MODEL_MAX_WORKERS and WECHAT_PARALLEL_PROVIDER_MAX_WORKERS before launch to override their defaults. Defaults are conservative and can be set with environment variables before launch:
 
 | Resource | Default |
 |---|---:|
@@ -99,7 +99,7 @@ Daily budget estimates are reserved before dispatch. Known actual usage reconcil
 
 A 429 or other classified model/provider cooldown is written to the same DB and is visible to both account instances. Model-success preference state remains in the account instance.
 
-Controller and Worker leases store host, PID and process-start identity, with heartbeats. A lease is removed only when the original process identity is proven gone. PID reuse, inaccessible process identity, another host, missing/corrupt Job sidecar, or database errors are not treated as proof of death. Any ambiguity blocks new dispatch rather than opening capacity. A controller lease is not released while its Worker process is still alive or unverified.
+Controller and Worker leases store host, PID and process-start identity, with heartbeats. Worker Job records and Supervisor sidecars also carry account_key, instance_id, runtime_root, controller_run_id, pipeline_run_id and coordinator lease identity for exact recovery ownership. A lease is removed only when the original process identity is proven gone. PID reuse, inaccessible process identity, another host, missing/corrupt Job sidecar, or database errors are not treated as proof of death. Any ambiguity blocks new dispatch rather than opening capacity. A controller lease is not released while its Worker process is still alive or unverified.
 
 The --status option reports active leases, Worker counts by account/model/Provider, recent request counts/tokens/wait time, active cooldowns and daily budget reservations. It does not expose prompts, tokens, cookies or raw headers.
 
@@ -119,6 +119,6 @@ If SQLite is unreadable/corrupt or a process identity cannot be verified, preser
 
 ## Automated verification and deployment boundary
 
-The synthetic unit tests use temporary folders, fake account JSON, fake Profile directories and fake profile-card files. They also test that the shared history ledger round-trips with the legacy single-account data and that runtime roots cannot overlap an Edge Profile. They do not require WeChat credentials, a real Edge Profile, browser cookies, OpenCode credentials or publication access.
+The synthetic unit tests use temporary folders, fake account JSON, fake Profile directories and fake profile-card files. They do not require WeChat credentials, a real Edge Profile, browser cookies, OpenCode credentials or publication access.
 
 GitHub Actions runs the coordinator and instance-isolation tests on the supported Python matrix and on Windows. The synthetic launcher integration test starts two real child processes and verifies their start windows overlap; it also verifies one child's failure does not terminate the other. The actual desktop/WeChat account workflow is not executed by CI: it requires the operator's local account configuration, Edge Profiles and authorized manual run. The issue implementation itself does not access or modify the local WeChat workspace or any real account Profile.

@@ -1898,14 +1898,7 @@ def run_controller(
             if len(ordered_accounts) != 1:
                 raise RuntimeError("Parallel runtime instances must execute exactly one account.")
             from scripts.parallel_runtime import acquire_controller_lease
-            global_lease = acquire_controller_lease(
-                ROOT,
-                ordered_accounts[0],
-                controller_run_id=str(manifest.get("controller_run_id") or ""),
-                pipeline_run_id=str(
-                    (manifest.get("accounts") or {}).get(ordered_accounts[0], {}).get("pipeline_run_id") or ""
-                ),
-            )
+            global_lease = acquire_controller_lease(ROOT, ordered_accounts[0])
     except Exception:
         if global_lease is not None:
             from scripts.parallel_runtime import release_controller_lease
@@ -2033,6 +2026,9 @@ def run_controller(
                     time.sleep(account_pace)
             print(f"\n[进度] 开始处理账号 {acc_index}/{len(ACCOUNTS)}: {account_key} ({label}) | 预计文章数: 4 篇 | 当前成功={succeeded_accounts}, 失败={failed_accounts}")
             pipeline_id = account_state["pipeline_run_id"]
+            if os.environ.get("WECHAT_PARALLEL_RUNTIME") == "1":
+                os.environ["WECHAT_PARALLEL_CONTROLLER_RUN_ID"] = str(manifest.get("controller_run_id") or "")
+                os.environ["WECHAT_PARALLEL_PIPELINE_RUN_ID"] = str(pipeline_id)
             pipeline_dir = _pipeline_run_dir(account_key, pipeline_id)
             pipeline_dirs.append(pipeline_dir)
             account_dir = run_dir / account_key
@@ -2076,9 +2072,6 @@ def run_controller(
                     )
                 else:
                     from scripts.run_daily_draft import run_daily_pipeline
-                    if os.environ.get("WECHAT_PARALLEL_RUNTIME") == "1":
-                        os.environ["WECHAT_PARALLEL_CONTROLLER_RUN_ID"] = str(manifest["controller_run_id"])
-                        os.environ["WECHAT_PARALLEL_PIPELINE_RUN_ID"] = str(pipeline_id)
                     with stdout_path.open("a", encoding="utf-8", newline="\n") as out_file, \
                          stderr_path.open("a", encoding="utf-8", newline="\n") as err_file:
                         with contextlib.redirect_stdout(_Tee(sys.__stdout__, out_file)), \

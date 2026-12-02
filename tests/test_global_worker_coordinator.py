@@ -176,6 +176,44 @@ class GlobalWorkerCoordinatorTests(unittest.TestCase):
             )
         self.assertNotEqual(first.lease_id, second.lease_id)
 
+    def test_model_worker_concurrency_is_atomic_across_accounts(self) -> None:
+        guoke = self.coordinator.acquire_account_lease(
+            account_key="guoke_lowcarbon", instance_id="g-1"
+        )
+        research = self.coordinator.acquire_account_lease(
+            account_key="research_subscription", instance_id="r-1"
+        )
+        self.coordinator.acquire_worker_lease(
+            account_key="guoke_lowcarbon", instance_id="g-1", job_id="model-job-1",
+            controller_lease_id=guoke.lease_id, global_limit=2, account_limit=1,
+            model_limit=1, provider_limit=2, model_id="provider/model-a",
+        )
+        with self.assertRaises(LeaseBusy):
+            self.coordinator.acquire_worker_lease(
+                account_key="research_subscription", instance_id="r-1", job_id="model-job-2",
+                controller_lease_id=research.lease_id, global_limit=2, account_limit=1,
+                model_limit=1, provider_limit=2, model_id="provider/model-a",
+            )
+
+    def test_provider_worker_concurrency_is_atomic_across_models(self) -> None:
+        guoke = self.coordinator.acquire_account_lease(
+            account_key="guoke_lowcarbon", instance_id="g-1"
+        )
+        research = self.coordinator.acquire_account_lease(
+            account_key="research_subscription", instance_id="r-1"
+        )
+        self.coordinator.acquire_worker_lease(
+            account_key="guoke_lowcarbon", instance_id="g-1", job_id="provider-job-1",
+            controller_lease_id=guoke.lease_id, global_limit=2, account_limit=1,
+            model_limit=2, provider_limit=1, model_id="provider/model-a",
+        )
+        with self.assertRaises(LeaseBusy):
+            self.coordinator.acquire_worker_lease(
+                account_key="research_subscription", instance_id="r-1", job_id="provider-job-2",
+                controller_lease_id=research.lease_id, global_limit=2, account_limit=1,
+                model_limit=2, provider_limit=1, model_id="provider/model-b",
+            )
+
     def test_missing_account_lease_blocks_worker_dispatch(self) -> None:
         with self.assertRaises(DispatchDenied):
             self.coordinator.acquire_worker_lease(
@@ -223,23 +261,12 @@ class GlobalWorkerCoordinatorTests(unittest.TestCase):
         job_id = "cli-sidecar-guard"
         job_dir = instance_root / "data" / "runtime" / "opencode" / "cli_jobs" / job_id
         job_dir.mkdir(parents=True)
-        worker = self.coordinator.acquire_worker_lease(
-            account_key="guoke_lowcarbon", instance_id="g-1", job_id=job_id,
-            controller_lease_id=account.lease_id, instance_root=instance_root,
-            pid=1111, start_token="controller-process-token",
-        )
-        identity = {
-            "account_key": "guoke_lowcarbon",
-            "instance_id": "g-1",
-            "controller_lease_id": account.lease_id,
-            "coordinator_lease_id": worker.lease_id,
-        }
         (job_dir / "job.json").write_text(json.dumps({
             "job_id": job_id,
             "state": "running",
-            "pid": 1111,
-            "process_start_token": "controller-process-token",
-            **identity,
+            "pid": None,
+            "supervisor_pid": None,
+            "process_start_token": None,
         }), encoding="utf-8")
         (job_dir / f"{job_id}.supervisor.json").write_text(json.dumps({
             "job_id": job_id,
@@ -249,8 +276,12 @@ class GlobalWorkerCoordinatorTests(unittest.TestCase):
             "child_pid": None,
             "child_start_token": None,
             "local_state": "waiting",
-            **identity,
         }), encoding="utf-8")
+        worker = self.coordinator.acquire_worker_lease(
+            account_key="guoke_lowcarbon", instance_id="g-1", job_id=job_id,
+            controller_lease_id=account.lease_id, instance_root=instance_root,
+            pid=1111, start_token="controller-process-token",
+        )
         from unittest.mock import patch
         from scripts import global_worker_coordinator as module
 
@@ -276,20 +307,9 @@ class GlobalWorkerCoordinatorTests(unittest.TestCase):
         job_id = "job-active"
         job_dir = instance_root / "data" / "runtime" / "opencode" / "cli_jobs" / job_id
         job_dir.mkdir(parents=True)
-        worker = self.coordinator.acquire_worker_lease(
-            account_key="guoke_lowcarbon", instance_id="g-1", job_id=job_id,
-            controller_lease_id=account.lease_id, instance_root=instance_root,
-        )
-        identity = {
-            "account_key": "guoke_lowcarbon",
-            "instance_id": "g-1",
-            "controller_lease_id": account.lease_id,
-            "coordinator_lease_id": worker.lease_id,
-        }
         (job_dir / "job.json").write_text(json.dumps({
             "job_id": job_id, "state": "running", "pid": None,
             "supervisor_pid": None, "process_start_token": None,
-            **identity,
         }), encoding="utf-8")
         (job_dir / f"{job_id}.supervisor.json").write_text(json.dumps({
             "job_id": job_id,
@@ -298,8 +318,11 @@ class GlobalWorkerCoordinatorTests(unittest.TestCase):
             "supervisor_start_token": "supervisor-token",
             "child_pid": 3333,
             "child_start_token": "child-token",
-            **identity,
         }), encoding="utf-8")
+        worker = self.coordinator.acquire_worker_lease(
+            account_key="guoke_lowcarbon", instance_id="g-1", job_id=job_id,
+            controller_lease_id=account.lease_id, instance_root=instance_root,
+        )
         from unittest.mock import patch
         from scripts.global_worker_coordinator import LeaseBusy
 
@@ -376,97 +399,6 @@ class GlobalWorkerCoordinatorTests(unittest.TestCase):
         self.assertEqual(observed[0], observed[1])
         self.assertEqual(observed[0], observed[2])
 
-    def test_worker_sidecar_must_match_account_instance_and_controller_pipeline(self) -> None:
-        account = self.coordinator.acquire_account_lease(
-            account_key="guoke_lowcarbon",
-            instance_id="g-identity",
-            controller_run_id="controller-identity",
-            pipeline_run_id="pipeline-identity",
-        )
-        instance_root = Path(self.temp.name) / "identity-instance"
-        job_id = "cli-identity-check"
-        job_dir = instance_root / "data" / "runtime" / "opencode" / "cli_jobs" / job_id
-        job_dir.mkdir(parents=True)
-        worker = self.coordinator.acquire_worker_lease(
-            account_key="guoke_lowcarbon",
-            instance_id="g-identity",
-            job_id=job_id,
-            controller_lease_id=account.lease_id,
-            instance_root=instance_root,
-            controller_run_id="controller-identity",
-            pipeline_run_id="pipeline-identity",
-            pid=1111,
-            start_token="worker-owner-token",
-        )
-        identity = {
-            "account_key": "guoke_lowcarbon",
-            "instance_id": "g-identity",
-            "controller_lease_id": account.lease_id,
-            "coordinator_lease_id": worker.lease_id,
-            "controller_run_id": "controller-identity",
-            "pipeline_run_id": "pipeline-identity",
-        }
-        (job_dir / "job.json").write_text(json.dumps({
-            "job_id": job_id,
-            "state": "running",
-            "pid": 1111,
-            "process_start_token": "worker-owner-token",
-            **identity,
-        }), encoding="utf-8")
-        sidecar = {
-            "job_id": job_id,
-            "attempt_id": job_id,
-            "supervisor_pid": 2222,
-            "supervisor_start_token": "supervisor-token",
-            "child_pid": 3333,
-            "child_start_token": "child-token",
-            **identity,
-        }
-        sidecar["pipeline_run_id"] = "another-pipeline"
-        sidecar_path = job_dir / f"{job_id}.supervisor.json"
-        sidecar_path.write_text(json.dumps(sidecar), encoding="utf-8")
-        from unittest.mock import patch
-
-        with patch("scripts.global_worker_coordinator._process_state", return_value="dead"):
-            snapshot = self.coordinator.snapshot()
-            self.assertEqual(
-                {item["lease_id"] for item in snapshot["leases"]},
-                {account.lease_id, worker.lease_id},
-            )
-
-            sidecar["pipeline_run_id"] = "pipeline-identity"
-            sidecar_path.write_text(json.dumps(sidecar), encoding="utf-8")
-            snapshot = self.coordinator.snapshot()
-            self.assertEqual(snapshot["leases"], [])
-
-    def test_model_and_provider_worker_limits_are_enforced_atomically(self) -> None:
-        guoke = self.coordinator.acquire_account_lease(
-            account_key="guoke_lowcarbon", instance_id="g-model"
-        )
-        research = self.coordinator.acquire_account_lease(
-            account_key="research_subscription", instance_id="r-model"
-        )
-        self.coordinator.acquire_worker_lease(
-            account_key="guoke_lowcarbon", instance_id="g-model",
-            job_id="model-cap-a", controller_lease_id=guoke.lease_id,
-            model_id="provider/model-a", global_limit=2, account_limit=1,
-            model_limit=1, provider_limit=2,
-        )
-        with self.assertRaises(LeaseBusy):
-            self.coordinator.acquire_worker_lease(
-                account_key="research_subscription", instance_id="r-model",
-                job_id="model-cap-b", controller_lease_id=research.lease_id,
-                model_id="provider/model-a", global_limit=2, account_limit=1,
-                model_limit=1, provider_limit=2,
-            )
-        with self.assertRaises(LeaseBusy):
-            self.coordinator.acquire_worker_lease(
-                account_key="research_subscription", instance_id="r-model",
-                job_id="provider-cap-b", controller_lease_id=research.lease_id,
-                model_id="provider/model-b", global_limit=2, account_limit=1,
-                model_limit=2, provider_limit=1,
-            )
-
     def test_pid_reuse_is_not_mistaken_for_the_original_process(self) -> None:
         import socket
         from unittest.mock import patch
@@ -489,17 +421,17 @@ class GlobalWorkerCoordinatorTests(unittest.TestCase):
 
     def test_model_and_provider_cooldown_lookup_is_shared_data(self) -> None:
         self.coordinator.set_cooldown(
-            scope_type="model", scope_key="provider/model-a", seconds=30, reason="EMPTY_OUTPUT"
+            scope_type="model", scope_key="provider/model-a", seconds=30, reason="empty"
         )
         self.coordinator.set_cooldown(
-            scope_type="provider", scope_key="provider", seconds=45, reason="HTTP_429"
+            scope_type="provider", scope_key="provider", seconds=45, reason="429"
         )
         model_wait, model_reason = self.coordinator.cooldown_remaining("model", "provider/model-a")
         provider_wait, provider_reason = self.coordinator.cooldown_remaining("provider", "provider")
         self.assertGreater(model_wait, 0)
         self.assertGreater(provider_wait, model_wait)
-        self.assertEqual(model_reason, "EMPTY_OUTPUT")
-        self.assertEqual(provider_reason, "HTTP_429")
+        self.assertEqual(model_reason, "empty")
+        self.assertEqual(provider_reason, "429")
 
     def test_corrupt_database_fails_closed(self) -> None:
         from scripts.global_worker_coordinator import CoordinatorUnavailable

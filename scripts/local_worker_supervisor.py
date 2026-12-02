@@ -62,6 +62,7 @@ class SupervisorTaskState:
     coordinator_lease_id: str | None = None
     controller_run_id: str | None = None
     pipeline_run_id: str | None = None
+    runtime_root: str | None = None
     schema_version: int = 5
 
 
@@ -227,6 +228,7 @@ def spawn_detached_supervisor(
     coordinator_lease_id: str | None = None,
     controller_run_id: str | None = None,
     pipeline_run_id: str | None = None,
+    runtime_root: str | None = None,
 ) -> int:
     """Launch an independent detached Supervisor process that owns the child CLI subprocess."""
     import sys
@@ -263,10 +265,6 @@ def spawn_detached_supervisor(
         cmd.extend(["--instance-id", str(instance_id)])
     if coordinator_lease_id:
         cmd.extend(["--coordinator-lease-id", str(coordinator_lease_id)])
-    if controller_run_id:
-        cmd.extend(["--controller-run-id", str(controller_run_id)])
-    if pipeline_run_id:
-        cmd.extend(["--pipeline-run-id", str(pipeline_run_id)])
     cmd.extend(["--", *child_cmd])
     proc = subprocess.Popen(
         cmd,
@@ -296,6 +294,7 @@ def _cli_main() -> None:
     parser.add_argument("--coordinator-lease-id", default="")
     parser.add_argument("--controller-run-id", default="")
     parser.add_argument("--pipeline-run-id", default="")
+    parser.add_argument("--runtime-root", default="")
     parser.add_argument("child_cmd", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     child_cmd = [c for c in args.child_cmd if c != "--"]
@@ -333,6 +332,7 @@ def _cli_main() -> None:
         coordinator_lease_id=args.coordinator_lease_id or None,
         controller_run_id=args.controller_run_id or None,
         pipeline_run_id=args.pipeline_run_id or None,
+        runtime_root=args.runtime_root or None,
     )
     sup.save_state(st)
     rc = child.wait()

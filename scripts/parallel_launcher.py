@@ -39,7 +39,7 @@ CONFIG_REQUIRED = {"accounts.json", "browser.json"}
 COPYABLE_CONFIG_SUFFIXES = {".json"}
 IGNORED_DIRS = {
     ".git", ".venv", "venv", "__pycache__", ".pytest_cache", ".mypy_cache",
-    ".ruff_cache", ".opencode", ".agents", "data", "logs", "output", "outputs", "reports", "artifacts", "temp", "work", "browser-profiles",
+    ".ruff_cache", ".opencode", ".agents", "data", "logs", "output", "outputs", "work", "browser-profiles",
 }
 IGNORED_FILES = {
     ".env", ".env.local", ".parallel_instance.json",
@@ -273,21 +273,8 @@ def _seed_shared_editorial(source_root: Path, shared_editorial: Path) -> None:
     for name in ("history_ledger.json", "candidate_reservations.json"):
         source = source_editorial / name
         target = shared_editorial / name
-        if source.is_file() and (
-            not target.exists() or source.stat().st_mtime_ns > target.stat().st_mtime_ns
-        ):
+        if source.is_file() and not target.exists():
             shutil.copy2(source, target)
-
-
-def _sync_shared_history_to_source(source_root: Path, shared_editorial: Path) -> None:
-    """Propagate the shared cross-account history back to legacy single-account entrypoints."""
-    source = source_root / "data" / "editorial" / "history_ledger.json"
-    shared = shared_editorial / "history_ledger.json"
-    if shared.is_file() and (
-        not source.exists() or shared.stat().st_mtime_ns > source.stat().st_mtime_ns
-    ):
-        source.parent.mkdir(parents=True, exist_ok=True)
-        shutil.copy2(shared, source)
 
 
 def _seed_shared_strategy(source_root: Path, shared_strategy: Path) -> None:
@@ -312,12 +299,8 @@ def prepare_instance(
         raise ValueError(f"Unsupported account key: {account_key}")
     source = Path(source_root).expanduser().resolve()
     runtime_root = Path(parallel_root).expanduser().resolve()
-    if (
-        runtime_root == source
-        or source in runtime_root.parents
-        or runtime_root in source.parents
-    ):
-        raise CoordinatorError("Parallel runtime root must not overlap or contain the source checkout.")
+    if runtime_root == source or source in runtime_root.parents:
+        raise CoordinatorError("Parallel runtime root must be outside the source checkout.")
     if not (source / "scripts" / "run_autonomous.py").is_file():
         raise CoordinatorError(f"Source checkout is not a WeChat_bat runtime root: {source}")
     source_accounts = _account_map(_read_json(source / "config" / "accounts.json"))
@@ -339,15 +322,6 @@ def prepare_instance(
         account_profiles[key] = resolved
     if account_key not in account_profiles:
         raise CoordinatorError(f"Configured Edge Profile directory is unavailable for {account_key}.")
-    for profile in account_profiles.values():
-        if (
-            runtime_root == profile
-            or runtime_root in profile.parents
-            or profile in runtime_root.parents
-        ):
-            raise CoordinatorError(
-                "Parallel runtime root overlaps an Edge Profile; refusing to write into or above a Profile."
-            )
 
     instance_root = runtime_root / "instances" / account_key
     database = Path(coordinator_database).expanduser().resolve()
@@ -433,25 +407,6 @@ def prepare_instance(
         encoding="utf-8",
     )
     return instance_root
-
-
-def _ensure_coordinator_store_safe(database: Path, parallel_root: Path) -> None:
-    """Never recreate a missing coordinator DB while persisted account runtime state exists."""
-    if database.exists():
-        return
-    instances_root = parallel_root / "instances"
-    if instances_root.is_dir():
-        existing = [
-            path for path in instances_root.iterdir()
-            if path.is_dir() and any(path.iterdir())
-        ]
-        if existing:
-            names = ", ".join(sorted(path.name for path in existing))
-            raise CoordinatorError(
-                "Global coordinator database is missing while account instance state still exists "
-                f"({names}); refusing to create a new empty lease database. Restore the original DB "
-                "or archive the entire parallel runtime root after proving all Workers are stopped."
-            )
 
 
 def _acquire_launcher_lock(shared_root: Path) -> tuple[Path, str]:
@@ -744,7 +699,6 @@ def main(argv: list[str] | None = None) -> int:
     shared_strategy = shared_root / "strategy"
 
     try:
-        _ensure_coordinator_store_safe(database, parallel_root)
         coordinator = GlobalWorkerCoordinator(database)
         if args.status:
             print(json.dumps(coordinator.snapshot(), ensure_ascii=False, indent=2))
@@ -835,7 +789,7 @@ def main(argv: list[str] | None = None) -> int:
             print("[Parallel] Cancelled before Worker dispatch. No draft workflow was started.")
             return 1
 
-        child_exit_code = _run_children(
+        return _run_children(
             instances,
             envs,
             accounts=tuple(selected_accounts),
@@ -845,8 +799,6 @@ def main(argv: list[str] | None = None) -> int:
                 "research_subscription": args.resume_research_run,
             },
         )
-        _sync_shared_history_to_source(source_root, shared_editorial)
-        return child_exit_code
     except Exception as exc:
         print(f"[Parallel] {type(exc).__name__}: {exc}", file=sys.stderr)
         return 2
