@@ -2308,6 +2308,13 @@ class OpenCodeCLIClient:
             "schema_version": 1,
             "engine": "opencode_cli",
             "job_id": job_id,
+            "account_key": os.environ.get("WECHAT_PARALLEL_ACCOUNT_KEY") if os.environ.get("WECHAT_PARALLEL_RUNTIME") == "1" else None,
+            "controller_run_id": os.environ.get("WECHAT_PARALLEL_CONTROLLER_RUN_ID") if os.environ.get("WECHAT_PARALLEL_RUNTIME") == "1" else None,
+            "pipeline_run_id": os.environ.get("WECHAT_PARALLEL_PIPELINE_RUN_ID") if os.environ.get("WECHAT_PARALLEL_RUNTIME") == "1" else None,
+            "instance_id": None,
+            "coordinator_lease_id": None,
+            "controller_lease_id": None,
+            "owner_host": None,
             "role": str(role),
             "worker_slot": str(worker_slot),
             "model_id": str(model_id),
@@ -2373,6 +2380,49 @@ class OpenCodeCLIClient:
             ensure_ascii=False,
             separators=(",", ":"),
         )
+        parallel_lease = None
+        if os.environ.get("WECHAT_PARALLEL_RUNTIME") == "1":
+            from scripts.parallel_runtime import reserve_parallel_worker, reserve_parallel_budget, release_parallel_worker
+            parallel_lease = reserve_parallel_worker(
+                project_root=root, job_id=job_id, model_id=str(model_id), role=str(role),
+            )
+            if parallel_lease is not None:
+                record["instance_id"] = parallel_lease[1].instance_id
+                record["coordinator_lease_id"] = parallel_lease[2].lease_id
+                record["controller_lease_id"] = parallel_lease[2].controller_lease_id
+                record["owner_host"] = parallel_lease[2].owner_host
+                _atomic_json(paths["record"], record)
+            try:
+                pricing_rows = auth_context.get("allowed_model_pricing", []) if isinstance(auth_context, dict) else []
+                matching_price = next(
+                    (item for item in pricing_rows if isinstance(item, dict) and item.get("model_id") == model_id),
+                    None,
+                )
+                estimated_cost = None
+                if isinstance(matching_price, dict):
+                    candidate_cost = matching_price.get("estimated_cost_usd")
+                    if isinstance(candidate_cost, (int, float)) and not isinstance(candidate_cost, bool):
+                        estimated_cost = float(candidate_cost)
+                    elif str(matching_price.get("pricing_class") or "").lower() == "free":
+                        rates = [matching_price.get(key) for key in ("input", "output", "cache_read", "cache_write")]
+                        if all(isinstance(value, (int, float)) and not isinstance(value, bool) and float(value) == 0.0 for value in rates):
+                            estimated_cost = 0.0
+                reserve_parallel_budget(
+                    parallel_lease, job_id=job_id, estimated_cost_usd=estimated_cost,
+                )
+            except Exception as exc:
+                record["state"] = "failed"
+                record["finished_at"] = _now()
+                record["start_failed"] = True
+                record["error"] = _redact(
+                    f"Global coordinator denied Worker dispatch: {type(exc).__name__}: {exc}"
+                )
+                _atomic_json(paths["record"], record)
+                if parallel_lease is not None:
+                    release_parallel_worker(
+                        parallel_lease, terminal_state="start_failed", actual_cost_usd=0.0,
+                    )
+                raise
         try:
             sup_res = run_supervised_cli_job(
                 state_dir=paths["record"].parent,
@@ -2383,6 +2433,11 @@ class OpenCodeCLIClient:
                 stdout_path=paths["events"],
                 stderr_path=paths["stderr"],
                 cwd=str(root),
+                account_key=record.get("account_key"),
+                instance_id=record.get("instance_id"),
+                coordinator_lease_id=record.get("coordinator_lease_id"),
+                controller_run_id=record.get("controller_run_id"),
+                pipeline_run_id=record.get("pipeline_run_id"),
             )
             process = None
             record["supervisor_pid"] = sup_res.get("supervisor_pid")
@@ -2392,6 +2447,11 @@ class OpenCodeCLIClient:
             record["finished_at"] = _now()
             record["start_failed"] = True
             _atomic_json(paths["record"], record)
+            if parallel_lease is not None:
+                from scripts.parallel_runtime import release_parallel_worker
+                release_parallel_worker(
+                    parallel_lease, terminal_state="start_failed", actual_cost_usd=0.0,
+                )
             # Popen raising proves no Worker process was created. Return the
             # durable Job ID so the orchestrator can read this terminal failure
             # and safely move to the next authorized model.
@@ -2424,6 +2484,27 @@ class OpenCodeCLIClient:
         record["started_at"] = _now()
         record["command"] = command
         _atomic_json(paths["record"], record)
+        if parallel_lease is not None:
+            from scripts.parallel_runtime import transfer_parallel_worker_owner
+            try:
+                transfer_parallel_worker_owner(parallel_lease, effective_pid, process_token)
+            except Exception as exc:
+                # Terminate only via the existing verified-PID cancellation path.
+                try:
+                    self.cancel_worker(job_id=job_id, raw_root=str(root))
+                except Exception:
+                    record["state"] = "outcome_unknown"
+                    record["finished_at"] = None
+                    record["recovery_required"] = True
+                    record["error"] = _redact(
+                        f"Coordinator owner-transfer failed and Supervisor termination was not confirmed: {type(exc).__name__}"
+                    )
+                    _atomic_json(paths["record"], record)
+                raise OpenCodeCLIError(
+                    "Shared Worker lease owner transfer failed; dispatch was aborted."
+                ) from exc
+            record["owner_host"] = parallel_lease[2].owner_host
+            _atomic_json(paths["record"], record)
         return {
             "job_id": job_id,
             "session_id": None,
@@ -2678,10 +2759,19 @@ class OpenCodeCLIClient:
     ) -> dict[str, Any]:
         root = Path(raw_root).resolve()
         deadline = time.monotonic() + max(0, float(timeout_seconds))
+        last_heartbeat = time.monotonic()
         while True:
             paths, record = self._refresh(root, job_id)
+            if record.get("coordinator_lease_id") and str(record.get("state") or "").lower() == "running":
+                if time.monotonic() - last_heartbeat >= 25.0:
+                    from scripts.parallel_runtime import heartbeat_parallel_job
+                    heartbeat_parallel_job(root, record)
+                    last_heartbeat = time.monotonic()
             state = str(record.get("state") or "outcome_unknown")
             if state in TERMINAL_STATES or state == "outcome_unknown":
+                if state in TERMINAL_STATES and record.get("coordinator_lease_id"):
+                    from scripts.parallel_runtime import release_parallel_job
+                    release_parallel_job(root, record, terminal_state=state, usage=record.get("usage"))
                 return {
                     "job_id": job_id,
                     "session_id": record.get("session_id"),
@@ -2732,6 +2822,9 @@ class OpenCodeCLIClient:
         if not result:
             result = _final_text(events)
         usage = record.get("usage") if isinstance(record.get("usage"), dict) else _usage(events)
+        if state in TERMINAL_STATES and record.get("coordinator_lease_id"):
+            from scripts.parallel_runtime import release_parallel_job
+            release_parallel_job(root, record, terminal_state=state, usage=usage)
         return {
             "job_id": job_id,
             "session_id": record.get("session_id") or _session_id(events),
@@ -2762,6 +2855,9 @@ class OpenCodeCLIClient:
             paths, record = self._refresh(root, job_id)
             state = str(record.get("state") or "outcome_unknown")
             if state in TERMINAL_STATES or state == "outcome_unknown":
+                if state in TERMINAL_STATES and record.get("coordinator_lease_id"):
+                    from scripts.parallel_runtime import release_parallel_job
+                    release_parallel_job(root, record, terminal_state=state, usage=record.get("usage"))
                 return {"job_id": job_id, "state": state, "terminated": False}
             if _pid_running(pid) and not _recorded_pid_matches(record):
                 record["state"] = "outcome_unknown"
@@ -2813,6 +2909,9 @@ class OpenCodeCLIClient:
         record["finished_at"] = _now()
         record["error"] = "Worker was cancelled by the local controller."
         _atomic_json(paths["record"], record)
+        if record.get("coordinator_lease_id"):
+            from scripts.parallel_runtime import release_parallel_job
+            release_parallel_job(root, record, terminal_state="interrupted", usage=record.get("usage"))
         return {"job_id": job_id, "state": "interrupted", "terminated": True}
 
 
@@ -2830,6 +2929,11 @@ def run_supervised_cli_job(
     stdout_path: Path | None = None,
     stderr_path: Path | None = None,
     cwd: str | None = None,
+    account_key: str | None = None,
+    instance_id: str | None = None,
+    coordinator_lease_id: str | None = None,
+    controller_run_id: str | None = None,
+    pipeline_run_id: str | None = None,
 ) -> dict[str, Any]:
     """Dispatch or reconnect to a detached LocalWorkerSupervisor owning the CLI subprocess."""
     from scripts.local_worker_supervisor import LocalWorkerSupervisor, spawn_detached_supervisor
@@ -2856,6 +2960,11 @@ def run_supervised_cli_job(
         stdout_path=stdout_path,
         stderr_path=stderr_path,
         cwd=cwd,
+        account_key=account_key,
+        instance_id=instance_id,
+        coordinator_lease_id=coordinator_lease_id,
+        controller_run_id=controller_run_id,
+        pipeline_run_id=pipeline_run_id,
     )
     return {
         "dispatched": True,

@@ -22,7 +22,12 @@ try:
 except ImportError:
     from common import ROOT, read_json
 
-WEEKLY_TOPIC_PLAN_PATH = ROOT / "data" / "strategy" / "weekly_topic_plan.json"
+_SHARED_STRATEGY_DIR = os.environ.get("WECHAT_SHARED_STRATEGY_DIR", "").strip()
+WEEKLY_TOPIC_PLAN_PATH = (
+    Path(_SHARED_STRATEGY_DIR).expanduser().resolve() / "weekly_topic_plan.json"
+    if _SHARED_STRATEGY_DIR
+    else ROOT / "data" / "strategy" / "weekly_topic_plan.json"
+)
 TOPIC_LEARNING_STATE_PATH = ROOT / "data" / "analytics" / "topic_learning_state.json"
 TAXONOMY_PATH = ROOT / "config" / "topics_taxonomy.json"
 SCHEMA_VERSION = "1.0"

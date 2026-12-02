@@ -387,13 +387,16 @@ COLLECTION_PILLAR_IDS = (
 )
 
 
-def _validate_local_collection_assets() -> dict[str, Any]:
+def _validate_local_collection_assets(target_accounts: list[str] | None = None) -> dict[str, Any]:
     """Validate both accounts' seven album mappings and native profile-card assets."""
     from scripts.collections import load_native_profile_card, resolve_collection
     from scripts.native_collection_assigner import album_id_from_url
 
     report: dict[str, Any] = {}
+    selected = set(_resolve_account_scope(target_accounts)[0])
     for account_key, label in ACCOUNTS:
+        if account_key not in selected:
+            continue
         validated = []
         for pillar_id in COLLECTION_PILLAR_IDS:
             _, account, collection = resolve_collection(account_key, pillar_id)
@@ -491,7 +494,7 @@ def _preflight(
     if skip_collections or use_api_draft:
         collection_assets = {"skipped": True, "reason": "skip_collections_enabled" if skip_collections else "api_draft_mode"}
     else:
-        collection_assets = _validate_local_collection_assets()
+        collection_assets = _validate_local_collection_assets(ordered_accounts)
 
     if use_api_draft:
         edge_runtime = {
@@ -674,6 +677,14 @@ def _new_controller(root: Path, target_accounts: list[str] | None = None) -> tup
             for key, label in selected_pairs
         },
     }
+    if os.environ.get("WECHAT_PARALLEL_RUNTIME") == "1":
+        from scripts.parallel_runtime import load_parallel_identity
+        parallel_identity = load_parallel_identity(ROOT)
+        if parallel_identity is None or len(ordered_accounts) != 1 or parallel_identity.account_key != ordered_accounts[0]:
+            raise RuntimeError("New controller does not match a single-account parallel instance.")
+        manifest["account_key"] = parallel_identity.account_key
+        manifest["instance_id"] = parallel_identity.instance_id
+        manifest["runtime_root"] = str(parallel_identity.instance_root)
     _atomic_json(run_dir / "controller_manifest.json", manifest)
     return run_dir, manifest
 
@@ -1850,6 +1861,18 @@ def run_controller(
         if not manifest_path.is_file():
             raise RuntimeError(f"Controller manifest not found: {manifest_path}")
         manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        if os.environ.get("WECHAT_PARALLEL_RUNTIME") == "1":
+            from scripts.parallel_runtime import load_parallel_identity
+            parallel_identity = load_parallel_identity(ROOT)
+            if parallel_identity is None:
+                raise RuntimeError("Parallel instance identity is unavailable during resume.")
+            if (
+                manifest.get("account_key") != parallel_identity.account_key
+                or manifest.get("instance_id") != parallel_identity.instance_id
+                or manifest.get("runtime_root") != str(parallel_identity.instance_root)
+                or manifest.get("target_accounts") != [parallel_identity.account_key]
+            ):
+                raise RuntimeError("Resume target account/instance/controller identity does not match this runtime.")
         manifest.pop("failed_stage", None)
         manifest.pop("preflight_error", None)
         manifest["status"] = "RECOVERING"
@@ -1866,10 +1889,29 @@ def run_controller(
         _atomic_json(run_dir / "controller_manifest.json", manifest)
         created_new_run = True
 
+    global_lease = None
+    lock_paths: list[Path] = []
     try:
-        # Acquire per-account leases in canonical order (both accounts in 'all' mode).
+        # Keep the existing local guard and add a cross-instance account lease.
         lock_paths = _acquire_account_locks(root, ordered_accounts)
+        if os.environ.get("WECHAT_PARALLEL_RUNTIME") == "1":
+            if len(ordered_accounts) != 1:
+                raise RuntimeError("Parallel runtime instances must execute exactly one account.")
+            from scripts.parallel_runtime import acquire_controller_lease
+            global_lease = acquire_controller_lease(
+                ROOT,
+                ordered_accounts[0],
+                controller_run_id=str(manifest.get("controller_run_id") or ""),
+                pipeline_run_id=str(
+                    (manifest.get("accounts") or {}).get(ordered_accounts[0], {}).get("pipeline_run_id") or ""
+                ),
+            )
     except Exception:
+        if global_lease is not None:
+            from scripts.parallel_runtime import release_controller_lease
+            release_controller_lease(global_lease)
+        if lock_paths:
+            _release_locks(lock_paths)
         if created_new_run:
             manifest["status"] = "ABORTED_CONCURRENT_START"
             manifest["finished_at"] = _now()
@@ -2034,6 +2076,9 @@ def run_controller(
                     )
                 else:
                     from scripts.run_daily_draft import run_daily_pipeline
+                    if os.environ.get("WECHAT_PARALLEL_RUNTIME") == "1":
+                        os.environ["WECHAT_PARALLEL_CONTROLLER_RUN_ID"] = str(manifest["controller_run_id"])
+                        os.environ["WECHAT_PARALLEL_PIPELINE_RUN_ID"] = str(pipeline_id)
                     with stdout_path.open("a", encoding="utf-8", newline="\n") as out_file, \
                          stderr_path.open("a", encoding="utf-8", newline="\n") as err_file:
                         with contextlib.redirect_stdout(_Tee(sys.__stdout__, out_file)), \
@@ -2193,7 +2238,12 @@ def run_controller(
         print(json.dumps(_safe_payload(report), ensure_ascii=False, indent=2))
         return 0 if manifest["status"] == "COMPLETED" else 2
     finally:
-        _release_locks(lock_paths)
+        try:
+            if global_lease is not None:
+                from scripts.parallel_runtime import release_controller_lease
+                release_controller_lease(global_lease)
+        finally:
+            _release_locks(lock_paths)
 
 
 def _run_preflight_only(
@@ -2207,7 +2257,13 @@ def _run_preflight_only(
     root.mkdir(parents=True, exist_ok=True)
     ordered_accounts, scope = _resolve_account_scope(target_accounts)
     lock_paths = _acquire_account_locks(root, ordered_accounts)
+    global_lease = None
     try:
+        if os.environ.get("WECHAT_PARALLEL_RUNTIME") == "1":
+            if len(ordered_accounts) != 1:
+                raise RuntimeError("Parallel runtime instances must preflight exactly one account.")
+            from scripts.parallel_runtime import acquire_controller_lease
+            global_lease = acquire_controller_lease(ROOT, ordered_accounts[0])
         report_path = root / ("preflight_last.json" if scope == "all" else f"preflight_last.{scope}.json")
         try:
             report = _preflight(
@@ -2246,7 +2302,12 @@ def _run_preflight_only(
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return exit_code
     finally:
-        _release_locks(lock_paths)
+        try:
+            if global_lease is not None:
+                from scripts.parallel_runtime import release_controller_lease
+                release_controller_lease(global_lease)
+        finally:
+            _release_locks(lock_paths)
 
 
 def main() -> int:

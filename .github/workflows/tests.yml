@@ -57,7 +57,9 @@ jobs:
             test_run_autonomous_resume.py \
             test_issue55_worker_reconciliation.py \
             test_issue55_research_resume_integration.py \
-            test_issue57_explicit_research_resume.py
+            test_issue57_explicit_research_resume.py \
+            test_global_worker_coordinator.py \
+            test_parallel_launcher.py
           do
             echo "::group::${test_file}"
             junit_file="test-results/${python_version}-${test_file%.py}.xml"
@@ -367,5 +369,5 @@ jobs:
           python-version: '3.13'
       - name: Install test dependencies
         run: python -m pip install --upgrade pip "pytest>=8,<9" "requests>=2.31,<3" "playwright>=1.45,<2" "Pillow>=10,<13" "PyMuPDF>=1.24,<2"
-      - name: Execute Windows BAT parsing tests with a stub PowerShell target
-        run: python -m pytest -q -ra tests/test_issue57_explicit_research_resume.py tests/test_windows_launcher.py
+      - name: Execute Windows BAT and parallel runtime integration tests
+        run: python -m pytest -q -ra tests/test_issue57_explicit_research_resume.py tests/test_global_worker_coordinator.py tests/test_parallel_launcher.py
