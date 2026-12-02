@@ -3,7 +3,7 @@ sys.stdout.reconfigure(encoding="utf-8")
 from pathlib import Path
 from playwright.sync_api import sync_playwright
 
-PROFILE_DIR = Path(__file__).resolve().parents[1] / "data" / "browser-profiles" / "research_subscription"
+PROFILE_DIR = Path(r"E:\Agent\WeChat\data\browser-profiles\research_subscription")
 EXPECTED_ACCOUNT = "成核生长"
 
 
