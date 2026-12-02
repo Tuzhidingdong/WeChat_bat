@@ -10,19 +10,33 @@ COMPATIBILITY_SKILL = REPO_ROOT / "SKILL.md"
 GLOBAL_SKILL_DIR = Path.home() / ".gemini" / "config" / "skills" / "wechat-control"
 GLOBAL_SKILL = GLOBAL_SKILL_DIR / "SKILL.md"
 
+# Install only the navigation and task-specific references needed by the compact
+# Skill. Do not copy the entire repository or its large source/test trees.
+SKILL_DOCS = (
+    "REPO_MAP.md",
+    "ARCHITECTURE.md",
+    "BROWSER_AUTOMATION.md",
+    "DELIVERY_SAFETY.md",
+    "EDITORIAL_GROWTH_STRATEGY.md",
+    "MODEL_GOVERNANCE.md",
+    "PIPELINE_RECOVERY.md",
+    "RESEARCH_ENGINE.md",
+    "WECHAT_OPERATIONS.md",
+    "WINDOWS_ONE_CLICK_CDP.md",
+)
+
 COMPATIBILITY_CONTENT = """# WeChat_control Skill — Compatibility Entry
 
 The canonical Skill specification is maintained at:
 .agents/skills/wechat-control/SKILL.md
 
-This file is a discovery pointer only. Do not maintain a second independent set of workflow rules here.
-Read the canonical Skill and its linked documents under docs/ for current project behavior.
+For repository navigation, start with AGENTS.md and docs/REPO_MAP.md.
+Do not maintain a second independent set of workflow or model rules here.
+Load only task-specific docs and bounded source/test ranges.
 
-Key contracts:
-- All OpenCode Go calls use the shared project model catalogue and free-first router.
-- Academic deep-read work keeps deterministic literature acquisition/PDF extraction and uses a separate full-text Translation Worker.
-- Writer and Reviewer are separate roles. Exactly one explicit Reviewer PASS is required before draft assembly.
-- Public publishing and fan mass-send remain separately authorized.
+Root scripts/, tests/, config/, and docs/ are authoritative for this
+repository. The .agents/skills/wechat-control/ code/docs are a portable
+distribution snapshot and may lag. Automated delivery remains draft-only.
 """
 
 
@@ -30,10 +44,20 @@ def main() -> None:
     if not CANONICAL_SKILL.is_file():
         raise FileNotFoundError(f"Canonical skill not found: {CANONICAL_SKILL}")
 
-    content = CANONICAL_SKILL.read_text(encoding="utf-8").rstrip() + "\n"
     GLOBAL_SKILL_DIR.mkdir(parents=True, exist_ok=True)
+    content = CANONICAL_SKILL.read_text(encoding="utf-8").rstrip() + "\n"
     GLOBAL_SKILL.write_text(content, encoding="utf-8")
     print(f"Synced canonical Skill: {GLOBAL_SKILL}")
+
+    docs_target = GLOBAL_SKILL_DIR / "docs"
+    for relative_path in SKILL_DOCS:
+        source = REPO_ROOT / "docs" / relative_path
+        if not source.is_file():
+            raise FileNotFoundError(f"Required Skill reference is missing: {source}")
+        destination = docs_target / relative_path
+        destination.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(source, destination)
+        print(f"Synced reference: {destination}")
 
     COMPATIBILITY_SKILL.write_text(COMPATIBILITY_CONTENT, encoding="utf-8")
     print(f"Updated compatibility pointer: {COMPATIBILITY_SKILL}")

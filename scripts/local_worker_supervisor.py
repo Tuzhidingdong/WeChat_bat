@@ -14,6 +14,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from enum import Enum
@@ -54,7 +55,9 @@ class SupervisorTaskState:
     updated_at: str
     child_exit_code: int | None = None
     finished_at: str | None = None
-    schema_version: int = 2
+    supervisor_start_token: str | None = None
+    child_start_token: str | None = None
+    schema_version: int = 3
 
 
 def _pid_alive(pid: int | None) -> bool:
@@ -82,6 +85,68 @@ def _pid_alive(pid: int | None) -> bool:
         return True
     except Exception:
         return False
+
+
+
+def _process_start_token(pid: int) -> str | None:
+    """Return a stable OS process-creation token for PID-reuse protection."""
+    if pid <= 0:
+        return None
+    if os.name == "nt":
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class FILETIME(ctypes.Structure):
+                _fields_ = [("dwLowDateTime", wintypes.DWORD), ("dwHighDateTime", wintypes.DWORD)]
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            open_process = kernel32.OpenProcess
+            open_process.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            open_process.restype = wintypes.HANDLE
+            handle = open_process(0x1000, False, int(pid))
+            if not handle:
+                return None
+            try:
+                created, exited, kernel_time, user_time = FILETIME(), FILETIME(), FILETIME(), FILETIME()
+                get_times = kernel32.GetProcessTimes
+                get_times.argtypes = [
+                    wintypes.HANDLE,
+                    ctypes.POINTER(FILETIME),
+                    ctypes.POINTER(FILETIME),
+                    ctypes.POINTER(FILETIME),
+                    ctypes.POINTER(FILETIME),
+                ]
+                get_times.restype = wintypes.BOOL
+                if not get_times(
+                    handle,
+                    ctypes.byref(created),
+                    ctypes.byref(exited),
+                    ctypes.byref(kernel_time),
+                    ctypes.byref(user_time),
+                ):
+                    return None
+                ticks = (int(created.dwHighDateTime) << 32) | int(created.dwLowDateTime)
+                return f"windows:{ticks}"
+            finally:
+                close_handle = kernel32.CloseHandle
+                close_handle.argtypes = [wintypes.HANDLE]
+                close_handle.restype = wintypes.BOOL
+                close_handle(handle)
+        except Exception:
+            return None
+    if sys.platform.startswith("linux"):
+        try:
+            remainder = Path(f"/proc/{pid}/stat").read_text(encoding="utf-8").rsplit(")", 1)[1]
+            fields = remainder.split()
+            return f"linux:{fields[19]}" if len(fields) > 19 else None
+        except (OSError, IndexError):
+            return None
+    try:
+        import psutil
+        return f"psutil:{psutil.Process(pid).create_time():.6f}"
+    except Exception:
+        return None
 
 
 class LocalWorkerSupervisor:
@@ -236,6 +301,8 @@ def _cli_main() -> None:
         local_state=LocalWorkflowState.WAITING.value,
         output_path=args.output_path,
         updated_at=datetime.now(timezone.utc).isoformat(),
+        supervisor_start_token=_process_start_token(os.getpid()),
+        child_start_token=_process_start_token(child.pid),
     )
     sup.save_state(st)
     rc = child.wait()
