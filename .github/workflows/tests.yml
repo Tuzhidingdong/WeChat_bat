@@ -268,7 +268,7 @@ jobs:
         run: |
           mkdir -p test-results
           python -m pytest -q -ra --junitxml="test-results/issue4-base-full-suite-py${{ matrix.python-version }}.xml" tests
-      - name: Upload PR #37 baseline result
+      - name: Upload Issue #4 exact-base result
         if: always()
         uses: actions/upload-artifact@v4
         with:
@@ -277,7 +277,7 @@ jobs:
           if-no-files-found: ignore
 
   classify-baseline:
-    name: Compare full-suite failures with PR #37 baseline
+    name: Compare full-suite failures with Issue #4 exact base
     needs: [unit-tests, baseline-unit-tests]
     if: always()
     runs-on: ubuntu-latest
@@ -288,7 +288,7 @@ jobs:
           pattern: full-suite-py*
           path: artifacts/current
           merge-multiple: true
-      - name: Download PR #37 baseline reports
+      - name: Download Issue #4 exact-base reports
         uses: actions/download-artifact@v4
         with:
           pattern: issue4-base-full-suite-py*
