@@ -15,6 +15,7 @@ import sys
 import time
 import uuid
 import errno
+import json
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -785,7 +786,7 @@ class GlobalWorkerCoordinator:
         if scope_type not in {"model", "provider"} or not scope_key:
             raise ValueError("Cooldown scope must be model or provider with a non-empty key.")
         raw_reason = str(reason or "").strip().upper()
-        if raw_reason == "EMPTY_OUTPUT":
+        if raw_reason in {"EMPTY", "EMPTY_OUTPUT", "NO_OUTPUT"} or "EMPTY OUTPUT" in raw_reason:
             safe_reason = "EMPTY_OUTPUT"
         elif "429" in raw_reason:
             safe_reason = "HTTP_429"
