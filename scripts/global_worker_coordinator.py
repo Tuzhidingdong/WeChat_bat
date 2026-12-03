@@ -172,6 +172,23 @@ def _process_state(host: str, pid: int, token: str) -> str:
     return "alive"
 
 
+def _canonical_path_identity(value: Any) -> str | None:
+    """Normalize a filesystem path for durable identity comparisons.
+
+    Windows may expose the same directory through a long user-profile path and
+    its 8.3 alias. Resolve both spellings before comparing them; never weaken
+    the other run/account/lease identity checks.
+    """
+    raw = str(value or "").strip()
+    if not raw:
+        return None
+    try:
+        resolved = Path(raw).expanduser().resolve(strict=False)
+    except (OSError, RuntimeError, ValueError):
+        return None
+    return os.path.normcase(os.path.normpath(str(resolved)))
+
+
 def _job_child_process_state(
     instance_root: str | Path,
     job_id: str,
@@ -190,7 +207,15 @@ def _job_child_process_state(
     def identity_matches(payload: dict[str, Any]) -> bool:
         for key in identity_keys:
             value = expected.get(key)
-            if value is not None and str(value).strip() and str(payload.get(key) or "") != str(value):
+            if value is None or not str(value).strip():
+                continue
+            if key == "runtime_root":
+                actual_path = _canonical_path_identity(payload.get(key))
+                expected_path = _canonical_path_identity(value)
+                if actual_path is None or actual_path != expected_path:
+                    return False
+                continue
+            if str(payload.get(key) or "") != str(value):
                 return False
         return True
 
