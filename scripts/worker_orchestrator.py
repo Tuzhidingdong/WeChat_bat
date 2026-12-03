@@ -55,7 +55,10 @@ def opencode_bridge_lock(
     try:
         if os.name == "nt":
             if os.fstat(fd).st_size == 0:
-                os.write(fd, b"0")
+                try:
+                    os.write(fd, b"0")
+                except OSError:
+                    pass
             while True:
                 try:
                     os.lseek(fd, 0, os.SEEK_SET)

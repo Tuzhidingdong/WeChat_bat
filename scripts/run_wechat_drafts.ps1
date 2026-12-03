@@ -64,8 +64,13 @@ if ($NoWorkers) { $PyArgs += "--no-workers" }
 if ($ForceFreshHarvest) { $PyArgs += "--force-fresh-harvest" }
 if ($UpdateAppMsgId) { $PyArgs += @("--update-appmsgid", $UpdateAppMsgId) }
 
+$ErrorActionPreference = "Continue"
+if (Get-Variable -Name PSNativeCommandUseErrorActionPreference -ErrorAction SilentlyContinue) {
+    $PSNativeCommandUseErrorActionPreference = $false
+}
 & $PythonExe @PyArgs 2>&1 | Tee-Object -FilePath $LogFile -Append
 $ExitCode = $LASTEXITCODE
+$ErrorActionPreference = "Stop"
 
 $EndTimestamp = Get-Date -Format "yyyy-MM-dd HH:mm:ss"
 Add-Content -Path $LogFile -Value "Finished [$Account] @ $EndTimestamp [ExitCode=$ExitCode]`n" -Encoding UTF8

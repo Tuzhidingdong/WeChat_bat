@@ -112,6 +112,7 @@ def resolve_stage1_paper(
     """
     acc_short = account_short_key(account_name)
     cache_dir = Path("data/literature_cache") / acc_short
+    load_ledger(account_name)
     ledger_path = resolve_ledger_path(account_name)
     harvester = LiteratureHarvester(cache_dir=str(cache_dir), ledger_path=str(ledger_path))
     rec = harvester.discover_and_download_fresh_paper(
