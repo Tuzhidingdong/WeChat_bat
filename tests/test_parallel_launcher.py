@@ -248,8 +248,8 @@ class ParallelConfigIsolationTests(unittest.TestCase):
         }
         (self.source / "config" / "accounts.json").write_text(json.dumps(accounts), encoding="utf-8")
         profiles = validate_source_configuration(self.source, skip_collections=False)
-        self.assertEqual(profiles["guoke_lowcarbon"], self.guoke_profile.resolve())
-        self.assertEqual(profiles["research_subscription"], self.research_profile.resolve())
+        self.assertEqual(Path(profiles["guoke_lowcarbon"]).resolve(), self.guoke_profile.resolve())
+        self.assertEqual(Path(profiles["research_subscription"]).resolve(), self.research_profile.resolve())
         runtime_root = self.base / "relative-profile-runtime"
         instance = prepare_instance(
             self.source, runtime_root, "guoke_lowcarbon",
@@ -259,7 +259,10 @@ class ParallelConfigIsolationTests(unittest.TestCase):
         instance_account = _account_map_for_test(
             json.loads((instance / "config" / "accounts.json").read_text(encoding="utf-8"))
         )
-        self.assertEqual(instance_account["guoke_lowcarbon"]["profile_dir"], str(self.guoke_profile.resolve()))
+        self.assertEqual(
+            Path(instance_account["guoke_lowcarbon"]["profile_dir"]).resolve(),
+            self.guoke_profile.resolve(),
+        )
 
     def test_profile_directory_inside_source_checkout_is_not_copied(self) -> None:
         protected = self.source / "private-profile-custom-name"
@@ -341,8 +344,8 @@ class ParallelConfigIsolationTests(unittest.TestCase):
         )
         self.assertEqual(set(instance_accounts), {"guoke_lowcarbon"})
         self.assertEqual(
-            instance_accounts["guoke_lowcarbon"]["profile_dir"],
-            str(self.guoke_profile.resolve()),
+            Path(instance_accounts["guoke_lowcarbon"]["profile_dir"]).resolve(),
+            self.guoke_profile.resolve(),
         )
 
     def test_two_account_instances_keep_writable_run_roots_separate(self) -> None:
