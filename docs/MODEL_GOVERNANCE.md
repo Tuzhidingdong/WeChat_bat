@@ -4,7 +4,7 @@
 
 All Worker calls use one shared model-discovery and routing policy. The catalogue is the current project's enabled chat-model list returned by OpenCode itself across configured Providers. Business modules and the CLI Runner must not maintain independent fixed model lists or bypass the central router.
 
-The first runtime integration covers the existing Writer and Reviewer workers. The policy defines Translator, Recovery and Classification roles so later workers can use the same interface; those roles are not described as implemented until their execution paths exist.
+The current runtime integrates Translator, Writer and Reviewer Workers through the shared catalogue and role-routing policy. Recovery and Classification roles remain reserved for later execution paths and are not claimed as implemented here.
 
 ## Catalog discovery and caching
 

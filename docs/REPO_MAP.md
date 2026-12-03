@@ -20,7 +20,7 @@ Use this as a directory, not as a request to read every listed file. The root ru
 | Windows setup / launch | `WINDOWS_ONE_CLICK_CDP.md` | `scripts/windows_launcher.py`, the selected BAT and its PowerShell launcher |
 | Run identity / resume / recovery | `PIPELINE_RECOVERY.md` | `scripts/run_autonomous.py`, `scripts/pipeline_resume.py` |
 | Main draft workflow | `README.md` | `scripts/run_daily.py`, `scripts/run_daily_draft.py` |
-| Model selection / cost / Worker dispatch | `MODEL_GOVERNANCE.md` | `scripts/opencode_model_catalog.py`, `scripts/opencode_model_router.py`, `scripts/opencode_cli_runner.py` |
+| Model selection / cost / Worker dispatch | `MODEL_GOVERNANCE.md`; `model_success_preference.md` for the advisory last-success ordering | `scripts/opencode_model_catalog.py`, `scripts/opencode_model_router.py`, `scripts/opencode_cli_runner.py` |
 | Translation / numeric checks | `MODEL_GOVERNANCE.md` | `scripts/worker_orchestrator.py`, `scripts/translation_validator.py`, corresponding tests |
 | PDF / figures / source provenance | — | `scripts/prepare_full_articles.py`, `scripts/literature_harvester.py`, `scripts/literature_pdf_extractor.py`, `scripts/pdf_vision_fallback.py`, `scripts/provenance_gate.py` |
 | Browser / editor / collection | `WINDOWS_ONE_CLICK_CDP.md` | `scripts/edge_cdp.py`, `scripts/browser_control.py`, `scripts/native_collection_assigner.py` |
