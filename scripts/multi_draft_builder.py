@@ -54,7 +54,12 @@ def _mark_title_for_review(art: dict, reason: str) -> None:
     print(f"  [Degraded Pass -> 待复核] Slot {art.get('slot', '?')} '{art['title']}': {reason}")
 
 
-def prepare_literature_article(art: dict, account_name: str, idx: int = 0) -> str:
+def prepare_literature_article(
+    art: dict,
+    account_name: str,
+    idx: int = 0,
+    all_cover_urls: set[str] | None = None,
+) -> str:
     """Validate and optionally auto-repair a literature review article using tiered grounding:
     - Fatal errors (empty markdown, missing figure/caption, HTML <img> count mismatch) raise AssertionError.
     - Minor flaws (subpanel letter mismatch, caption format flaw after 1 repair, or AUDIT_STATUS: FAIL)
@@ -133,6 +138,16 @@ def prepare_literature_article(art: dict, account_name: str, idx: int = 0) -> st
                 f"but Stage 2 bundle has {expected_fig_cnt} figures!"
             )
 
+    cover_urls_to_block = {str(u).strip() for u in (all_cover_urls or set()) if str(u).strip()}
+    own_cover = str(art.get("cdn_url") or "").strip()
+    if own_cover:
+        cover_urls_to_block.add(own_cover)
+    for fig_idx, img_url in enumerate(in_article_figs, start=1):
+        if img_url.strip() in cover_urls_to_block:
+            raise AssertionError(
+                f"[COVER_FIGURE_COLLISION] Slot {idx+1} in-article Figure {fig_idx} uses a cover CDN URL ({img_url})!"
+            )
+
     if art.get("audit_failed"):
         _mark_title_for_review(art, "Reviewer reported AUDIT_STATUS: FAIL")
 
@@ -176,6 +191,11 @@ def build_multi_article_draft(account_name: str, articles: list[dict], update_ap
         print("[MultiDraft] Account session verified.")
 
         # 1. Enforce Explicit Cover Invariant & Paper Figure Quarantine
+        all_cover_urls = {
+            str(a.get("cdn_url") or "").strip()
+            for a in articles
+            if str(a.get("cdn_url") or "").strip()
+        }
         prepared_articles = []
         for idx, art in enumerate(articles):
             explicit_fid = art.get("file_id")
@@ -202,7 +222,12 @@ def build_multi_article_draft(account_name: str, articles: list[dict], update_ap
 
             # Hard Security Assertion 2: Literature review articles MUST execute Stage 1-3 with authentic in-article figures!
             art_title = art.get("title", "")
-            art_content = prepare_literature_article(art, account_name, idx=idx)
+            art_content = prepare_literature_article(
+                art,
+                account_name,
+                idx=idx,
+                all_cover_urls=all_cover_urls,
+            )
             art_title = art.get("title", "")
 
             # Hard Security Assertion 3: Anti-Duplicate & Zero Historical Data Reuse Gate!

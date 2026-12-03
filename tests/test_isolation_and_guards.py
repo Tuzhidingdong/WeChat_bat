@@ -269,3 +269,84 @@ def test_legacy_ledger_auto_migration(tmp_path: Path, monkeypatch: pytest.Monkey
         "guoke_lowcarbon",
     )
     assert is_dup
+
+
+def test_match_uploaded_file_item_rejects_previous_cover():
+    from scripts.literature_typesetter import _match_uploaded_file_item
+
+    seen = {"1001"}
+    latest = [
+        {"file_id": "1001", "name": "cover_sub_chenghue_s4.png", "cdn_url": "https://mmbiz.qpic.cn/cover4"},
+        {"file_id": "1000", "name": "cover_head_chenghue.png", "cdn_url": "https://mmbiz.qpic.cn/cover1"},
+    ]
+    assert _match_uploaded_file_item(latest, "paper_chenghue_fig1.png", seen) is None
+
+    latest_after = [
+        {"file_id": "1002", "name": "paper_chenghue_fig1.png", "cdn_url": "https://mmbiz.qpic.cn/fig1"},
+        *latest,
+    ]
+    matched = _match_uploaded_file_item(latest_after, "paper_chenghue_fig1.png", seen)
+    assert matched is not None
+    assert matched["file_id"] == "1002"
+    assert matched["cdn_url"] == "https://mmbiz.qpic.cn/fig1"
+
+
+def test_validate_uploaded_assets_isolation_blocks_cover_collision():
+    from scripts.literature_typesetter import validate_uploaded_assets_isolation
+
+    covers = {
+        "slot1": {"cdn_url": "https://mmbiz.qpic.cn/cover1"},
+        "slot4": {"cdn_url": "https://mmbiz.qpic.cn/cover4"},
+    }
+    validate_uploaded_assets_isolation(
+        {1: "https://mmbiz.qpic.cn/fig1", 2: "https://mmbiz.qpic.cn/fig2"},
+        covers,
+    )
+
+    with pytest.raises(AssertionError, match="ASSET_ISOLATION_VIOLATION"):
+        validate_uploaded_assets_isolation(
+            {1: "https://mmbiz.qpic.cn/cover4", 2: "https://mmbiz.qpic.cn/fig2"},
+            covers,
+        )
+
+    with pytest.raises(AssertionError, match="ASSET_ISOLATION_VIOLATION"):
+        validate_uploaded_assets_isolation(
+            {1: "https://mmbiz.qpic.cn/fig1", 2: "https://mmbiz.qpic.cn/fig1"},
+            covers,
+        )
+
+
+def test_prepare_literature_article_blocks_cover_url_in_body(tmp_path: Path):
+    from scripts.multi_draft_builder import prepare_literature_article
+
+    bundle = {
+        "figures": [
+            {"fig_id": 1, "subpanels_detected": [], "full_caption": "Fig. 1 | A"},
+            {"fig_id": 2, "subpanels_detected": [], "full_caption": "Fig. 2 | B"},
+        ]
+    }
+    bp = tmp_path / "bundle.json"
+    bp.write_text(json.dumps(bundle), encoding="utf-8")
+    md = (
+        "# 测试标题\n\n"
+        "> 测试摘要\n\n"
+        "![图 1 ｜ A](https://mmbiz.qpic.cn/cover4)\n\n"
+        "![图 2 ｜ B](https://mmbiz.qpic.cn/fig2)\n"
+    )
+    art = {
+        "slot": 1,
+        "title": "测试标题",
+        "pillar_id": "scientific_agents",
+        "bundle_path": str(bp),
+        "md_body": md,
+        "figures_cdn_map": {1: "https://mmbiz.qpic.cn/cover4", 2: "https://mmbiz.qpic.cn/fig2"},
+        "html_body": '<p><img src="https://mmbiz.qpic.cn/cover4" /><img src="https://mmbiz.qpic.cn/fig2" /></p>',
+        "cdn_url": "https://mmbiz.qpic.cn/cover1",
+    }
+    with pytest.raises(AssertionError, match="COVER_FIGURE_COLLISION"):
+        prepare_literature_article(
+            art,
+            "research_subscription",
+            idx=0,
+            all_cover_urls={"https://mmbiz.qpic.cn/cover1", "https://mmbiz.qpic.cn/cover4"},
+        )
