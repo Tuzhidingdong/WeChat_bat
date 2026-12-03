@@ -535,6 +535,45 @@ def synthesize_grounded_zh_caption(fig: dict) -> str:
     return f"图 {fid} ｜ {zh_head}。" + "；".join(sub_parts) + "。"
 
 
+def repair_markdown_grounding(
+    bundle: dict,
+    md_text: str,
+    fig_cdn_map: Optional[Dict[int, str]] = None,
+) -> str:
+    """Deterministically repairs figure captions/embeddings from Stage 2 ground-truth
+    `bundle['figures']` in a single local pass (no external calls, no loops).
+    """
+    figures = sorted(bundle.get("figures", []), key=lambda f: int(f["fig_id"]))
+    repaired_md = md_text
+
+    for fig in figures:
+        fid = int(fig["fig_id"])
+        allowed = set(fig.get("subpanels_detected", []))
+        grounded_cap = synthesize_grounded_zh_caption(fig)
+        cdn_url = (fig_cdn_map or {}).get(fid, f"https://mmbiz.qpic.cn/fig_{fid}.png")
+
+        pat = re.compile(rf"^!\[图\s*{fid}\s*[｜|：:][^\]]*\]\((https?://[^\)\s]+)\)\s*$", flags=re.MULTILINE)
+        m = pat.search(repaired_md)
+        if m:
+            existing_url = m.group(1)
+            cur_alt_m = re.match(r"^!\[(.+)\]\(", m.group(0).strip())
+            cur_alt = cur_alt_m.group(1) if cur_alt_m else ""
+            found_sub = set(_extract_caption_subpanels(cur_alt))
+            illegal = found_sub - allowed
+            missing_tail = bool(allowed and max(allowed) not in found_sub)
+            bad_prefix = not bool(re.match(r"^图\s*\d+\s*｜\s*.+$", cur_alt))
+            if illegal or missing_tail or bad_prefix:
+                repaired_md = pat.sub(f"![{grounded_cap}]({existing_url})", repaired_md, count=1)
+        else:
+            insert_block = f"\n\n![{grounded_cap}]({cdn_url})\n\n"
+            if "文献信息：" in repaired_md:
+                repaired_md = repaired_md.replace("文献信息：", insert_block + "文献信息：", 1)
+            else:
+                repaired_md += insert_block
+
+    return repaired_md
+
+
 def auto_repair_and_verify_grounding(
     bundle: dict,
     md_text: str,
@@ -551,35 +590,7 @@ def auto_repair_and_verify_grounding(
     except AssertionError as err:
         print(f"  [Grounding Auto-Repair] Detected gate mismatch ({err}); executing deterministic Stage 2 alignment...")
 
-    figures = sorted(bundle.get("figures", []), key=lambda f: int(f["fig_id"]))
-    repaired_md = md_text
-
-    for fig in figures:
-        fid = int(fig["fig_id"])
-        allowed = set(fig.get("subpanels_detected", []))
-        grounded_cap = synthesize_grounded_zh_caption(fig)
-        cdn_url = (fig_cdn_map or {}).get(fid, f"https://mmbiz.qpic.cn/fig_{fid}.png")
-
-        pat = re.compile(rf"^!\[图\s*{fid}\s*[｜|：:][^\]]*\]\((https?://[^\)\s]+)\)\s*$", flags=re.MULTILINE)
-        m = pat.search(repaired_md)
-        if m:
-            existing_url = m.group(1)
-            # Check if this specific figure's caption violates Gate 2
-            cur_alt_m = re.match(r"^!\[(.+)\]\(", m.group(0).strip())
-            cur_alt = cur_alt_m.group(1) if cur_alt_m else ""
-            found_sub = set(_extract_caption_subpanels(cur_alt))
-            illegal = found_sub - allowed
-            missing_tail = bool(allowed and max(allowed) not in found_sub)
-            bad_prefix = not bool(re.match(r"^图\s*\d+\s*｜\s*.+$", cur_alt))
-            if illegal or missing_tail or bad_prefix:
-                repaired_md = pat.sub(f"![{grounded_cap}]({existing_url})", repaired_md, count=1)
-        else:
-            # Insert missing figure before the reference footer
-            insert_block = f"\n\n![{grounded_cap}]({cdn_url})\n\n"
-            if "文献信息：" in repaired_md:
-                repaired_md = repaired_md.replace("文献信息：", insert_block + "文献信息：", 1)
-            else:
-                repaired_md += insert_block
+    repaired_md = repair_markdown_grounding(bundle, md_text, fig_cdn_map=fig_cdn_map)
 
     # Re-verify strictly after repair
     verify_grounding_assertions(bundle, repaired_md)
@@ -615,7 +626,17 @@ def check_numerical_consistency(bundle: dict, md_text: str) -> list[str]:
         source_chunks = [str(bundle.get("abstract", ""))]
         for sec in bundle.get("sections", []) or []:
             if isinstance(sec, dict):
-                source_chunks.append(str(sec.get("text", "")) or str(sec.get("content", "")))
+                if sec.get("title"):
+                    source_chunks.append(str(sec["title"]))
+                paras = sec.get("paragraphs")
+                if isinstance(paras, list):
+                    source_chunks.extend(str(p) for p in paras if p)
+                elif isinstance(paras, str) and paras:
+                    source_chunks.append(paras)
+                if sec.get("text"):
+                    source_chunks.append(str(sec["text"]))
+                if sec.get("content"):
+                    source_chunks.append(str(sec["content"]))
             else:
                 source_chunks.append(str(sec))
         if bundle.get("full_text"):

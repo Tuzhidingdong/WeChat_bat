@@ -79,16 +79,45 @@ def _title_similarity(t1: str, t2: str) -> float:
         
     return max(j_raw, j_clean, overlap * 0.95)
 
+def _record_matches_account(rec: dict, account_name: str, short_key: str) -> bool:
+    rec_acc = str(rec.get("account", "")).strip().lower()
+    if not rec_acc or rec_acc == "both":
+        return True
+    if rec_acc == account_name.strip().lower():
+        return True
+    if short_key == "guoke" and "guoke" in rec_acc:
+        return True
+    if short_key == "chenghue" and ("research" in rec_acc or "chenghue" in rec_acc):
+        return True
+    return False
+
+
 def load_ledger(account_name: Optional[str] = None) -> dict:
     path = resolve_ledger_path(account_name)
     if not path.exists():
         path.parent.mkdir(parents=True, exist_ok=True)
+        migrated_records: list[dict] = []
+        if account_name and path != LEDGER_PATH and LEDGER_PATH.exists():
+            try:
+                legacy_data = json.loads(LEDGER_PATH.read_text(encoding="utf-8"))
+                short_key = path.stem.replace("history_ledger_", "", 1)
+                migrated_records = [
+                    r for r in legacy_data.get("records", [])
+                    if _record_matches_account(r, account_name, short_key)
+                ]
+                if migrated_records:
+                    print(
+                        f"[Ledger] Migrated {len(migrated_records)} legacy record(s) from "
+                        f"{LEDGER_PATH} -> {path} for '{account_name}'."
+                    )
+            except Exception:
+                migrated_records = []
         initial_data = {
             "version": "1.0.0",
             "description": "WeChat Publishing History Ledger for Zero-Duplicate Enforcement",
-            "records": []
+            "records": migrated_records
         }
-        path.write_text(json.dumps(initial_data, indent=2, ensure_ascii=False), encoding="utf-8")
+        save_ledger(initial_data, account_name)
         return initial_data
     try:
         return json.loads(path.read_text(encoding="utf-8"))

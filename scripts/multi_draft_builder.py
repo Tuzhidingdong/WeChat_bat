@@ -12,8 +12,131 @@ from pathlib import Path
 from playwright.sync_api import sync_playwright
 from scripts.dedup_checker import check_duplicate, record_draft_batch
 from scripts.collections import ensure_publication_footer
-from scripts.literature_typesetter import auto_repair_and_verify_grounding, check_numerical_consistency
+from scripts.literature_typesetter import (
+    auto_repair_and_verify_grounding,
+    check_numerical_consistency,
+    repair_markdown_grounding,
+)
 from scripts.render_wechat import render
+
+_MINOR_GROUNDING_MARKERS = (
+    "[SUBPANEL_HALLUCINATION_VIOLATION]",
+    "[SUBPANEL_TRUNCATION_VIOLATION]",
+    "[CAPTION_FORMAT_VIOLATION]",
+)
+
+
+def strip_markdown_front_meta(md_text: str) -> str:
+    """Strip top `# title`, `> digest`, and `<!-- COLLECTION_PILLAR_ID: ... -->` lines
+    before re-rendering body HTML, matching `extract_meta_from_markdown` in `run_daily_draft.py`.
+    """
+    seen_title = False
+    seen_digest = False
+    body_lines: list[str] = []
+    for line in md_text.strip().split("\n"):
+        stripped = line.strip()
+        if stripped.startswith("# ") and not seen_title:
+            seen_title = True
+            continue
+        if stripped.startswith("<!--") and "COLLECTION_PILLAR_ID:" in stripped:
+            continue
+        if stripped.startswith("> ") and not seen_digest:
+            seen_digest = True
+            continue
+        body_lines.append(line)
+    return "\n".join(body_lines)
+
+
+def _mark_title_for_review(art: dict, reason: str) -> None:
+    title = str(art.get("title", "")).strip()
+    if not title.startswith("[待复核] "):
+        art["title"] = f"[待复核] {title}" if title else "[待复核] 未命名草稿"
+    print(f"  [Degraded Pass -> 待复核] Slot {art.get('slot', '?')} '{art['title']}': {reason}")
+
+
+def prepare_literature_article(art: dict, account_name: str, idx: int = 0) -> str:
+    """Validate and optionally auto-repair a literature review article using tiered grounding:
+    - Fatal errors (empty markdown, missing figure/caption, HTML <img> count mismatch) raise AssertionError.
+    - Minor flaws (subpanel letter mismatch, caption format flaw after 1 repair, or AUDIT_STATUS: FAIL)
+      degrade gracefully with a warning and prefix title with '[待复核] '.
+    Returns the final rendered HTML body.
+    """
+    art_title = art.get("title", "")
+    art_content = art.get("html_body", "")
+    is_lit_slot = (
+        idx == 0
+        or "论文精读" in art_title
+        or "顶刊直译" in art_title
+        or "【论文精读】" in art_content
+    )
+    if not is_lit_slot:
+        if art.get("audit_failed"):
+            _mark_title_for_review(art, "Reviewer reported AUDIT_STATUS: FAIL")
+        return art_content
+
+    bundle_path = art.get("bundle_path")
+    md_body = str(art.get("md_body", "") or "")
+    bundle_obj = None
+    if bundle_path and Path(bundle_path).exists():
+        if not md_body.strip():
+            raise AssertionError(
+                f"[FATAL_EMPTY_MARKDOWN] Slot {idx+1} '{art_title}' has empty markdown body!"
+            )
+        bundle_obj = json.loads(Path(bundle_path).read_text(encoding="utf-8"))
+        try:
+            repaired_md = auto_repair_and_verify_grounding(
+                bundle_obj,
+                md_body,
+                fig_cdn_map=art.get("figures_cdn_map"),
+            )
+        except AssertionError as err:
+            err_str = str(err)
+            if any(marker in err_str for marker in _MINOR_GROUNDING_MARKERS):
+                # Recompute deterministic repaired markdown once without raising on minor subpanel/format flaws
+                repaired_md = repair_markdown_grounding(
+                    bundle_obj,
+                    md_body,
+                    fig_cdn_map=art.get("figures_cdn_map"),
+                )
+                _mark_title_for_review(art, f"Minor grounding flaw after 1 repair: {err_str}")
+            else:
+                raise
+
+        if repaired_md != md_body:
+            art["md_body"] = repaired_md
+            clean_body_md = strip_markdown_front_meta(repaired_md)
+            art_content = render(
+                clean_body_md,
+                metadata={
+                    "account_key": account_name,
+                    "pillar_id": art.get("pillar_id") or "scientific_agents",
+                },
+            )
+            art["html_body"] = art_content
+
+        check_numerical_consistency(bundle_obj, repaired_md)
+
+    in_article_figs = re.findall(r'<img[^>]+src=["\'](https?://[^"\']+)["\']', art_content)
+    if len(in_article_figs) < 2:
+        raise AssertionError(
+            f"[ACADEMIC INTEGRITY VIOLATION] Slot {idx+1} '{art_title}' is marked as '论文精读' "
+            f"but only contains {len(in_article_figs)} in-article figures!\n"
+            f"MANDATORY REQUIREMENT: Every literature review article MUST strictly execute Stage 1 (PDF acquisition), "
+            f"Stage 2 (native PyMuPDF figure extraction), and Stage 3 (figure CDN upload + faithful translation typesetting). "
+            f"Pure-text shortcuts or omitting figures is strictly prohibited by specification!"
+        )
+    if bundle_obj is not None:
+        expected_fig_cnt = len(bundle_obj.get("figures", []))
+        if len(in_article_figs) != expected_fig_cnt:
+            raise AssertionError(
+                f"[FIGURE COUNT MISMATCH] Slot {idx+1} HTML contains {len(in_article_figs)} <img> tags, "
+                f"but Stage 2 bundle has {expected_fig_cnt} figures!"
+            )
+
+    if art.get("audit_failed"):
+        _mark_title_for_review(art, "Reviewer reported AUDIT_STATUS: FAIL")
+
+    return art_content
 
 def build_multi_article_draft(account_name: str, articles: list[dict], update_appmsgid: Optional[str | int] = None) -> dict:
     """Builds and saves a multi-article bundle (up to 8, standard 4) into the specified account."""
@@ -79,46 +202,8 @@ def build_multi_article_draft(account_name: str, articles: list[dict], update_ap
 
             # Hard Security Assertion 2: Literature review articles MUST execute Stage 1-3 with authentic in-article figures!
             art_title = art.get("title", "")
-            art_content = art.get("html_body", "")
-            if idx == 0 or "论文精读" in art_title or "顶刊直译" in art_title or "【论文精读】" in art_content:
-                bundle_path = art.get("bundle_path")
-                md_body = art.get("md_body", "")
-                bundle_obj = None
-                if bundle_path and Path(bundle_path).exists():
-                    bundle_obj = json.loads(Path(bundle_path).read_text(encoding="utf-8"))
-                    if md_body:
-                        repaired_md = auto_repair_and_verify_grounding(
-                            bundle_obj,
-                            md_body,
-                            fig_cdn_map=art.get("figures_cdn_map"),
-                        )
-                        if repaired_md != md_body:
-                            art["md_body"] = repaired_md
-                            art_content = render(
-                                repaired_md,
-                                metadata={
-                                    "account_key": account_name,
-                                    "pillar_id": art.get("pillar_id") or "scientific_agents",
-                                },
-                            )
-                        check_numerical_consistency(bundle_obj, repaired_md)
-
-                in_article_figs = re.findall(r'<img[^>]+src=["\'](https?://[^"\']+)["\']', art_content)
-                if len(in_article_figs) < 2:
-                    raise AssertionError(
-                        f"[ACADEMIC INTEGRITY VIOLATION] Slot {idx+1} '{art_title}' is marked as '论文精读' "
-                        f"but only contains {len(in_article_figs)} in-article figures!\n"
-                        f"MANDATORY REQUIREMENT: Every literature review article MUST strictly execute Stage 1 (PDF acquisition), "
-                        f"Stage 2 (native PyMuPDF figure extraction), and Stage 3 (figure CDN upload + faithful translation typesetting). "
-                        f"Pure-text shortcuts or omitting figures is strictly prohibited by specification!"
-                    )
-                if bundle_obj is not None:
-                    expected_fig_cnt = len(bundle_obj.get("figures", []))
-                    if len(in_article_figs) != expected_fig_cnt:
-                        raise AssertionError(
-                            f"[FIGURE COUNT MISMATCH] Slot {idx+1} HTML contains {len(in_article_figs)} <img> tags, "
-                            f"but Stage 2 bundle has {expected_fig_cnt} figures!"
-                        )
+            art_content = prepare_literature_article(art, account_name, idx=idx)
+            art_title = art.get("title", "")
 
             # Hard Security Assertion 3: Anti-Duplicate & Zero Historical Data Reuse Gate!
             pillar_id = str(art.get("pillar_id") or "").strip()
@@ -192,18 +277,24 @@ def build_multi_article_draft(account_name: str, articles: list[dict], update_ap
         if appmsgid:
             record_draft_batch(account_name, articles, appmsgid)
 
-        # 3. Navigate to draft box and capture verification screenshot
-        list_url = f"https://mp.weixin.qq.com/cgi-bin/appmsg?begin=0&count=10&type=77&action=list_card&token={token}&lang=zh_CN"
-        page.goto(list_url, wait_until="domcontentloaded")
-        page.wait_for_timeout(4000)
+        # 3. Navigate to draft box and capture verification screenshot (non-blocking)
+        shot_dest = Path(f"data/screenshots/{account_name}_multi_draft_verified.png")
+        cards_summary = []
+        try:
+            list_url = f"https://mp.weixin.qq.com/cgi-bin/appmsg?begin=0&count=10&type=77&action=list_card&token={token}&lang=zh_CN"
+            page.goto(list_url, wait_until="domcontentloaded")
+            page.wait_for_timeout(4000)
 
-        shot_dest = Path(f"C:/Users/Administrator/.gemini/antigravity/brain/f9c3db32-8c7f-4c6c-96af-c28d6ae391ed/{account_name}_multi_draft_verified.png")
-        page.screenshot(path=str(shot_dest))
-        print(f"[MultiDraft] Multi-article draft card screenshot saved: {shot_dest}")
+            shot_dest.parent.mkdir(parents=True, exist_ok=True)
+            page.screenshot(path=str(shot_dest))
+            print(f"[MultiDraft] Multi-article draft card screenshot saved: {shot_dest}")
 
-        cards_summary = page.evaluate("""() => {
-            return Array.from(document.querySelectorAll('.appmsg-card, .weui-desktop-card, .appmsg_card_wrp')).map(c => c.innerText.trim());
-        }""")
+            cards_summary = page.evaluate("""() => {
+                return Array.from(document.querySelectorAll('.appmsg-card, .weui-desktop-card, .appmsg_card_wrp')).map(c => c.innerText.trim());
+            }""")
+        except Exception as exc:
+            print(f"[MultiDraft WARNING] Verification screenshot skipped due to error: {exc}")
+            shot_dest = None
 
         context.close()
         return {
@@ -211,7 +302,7 @@ def build_multi_article_draft(account_name: str, articles: list[dict], update_ap
             "account": account["display_name"],
             "appmsgid": appmsgid,
             "articles_count": len(prepared_articles),
-            "screenshot": str(shot_dest),
+            "screenshot": str(shot_dest) if shot_dest else "",
             "backend_cards": cards_summary
         }
 

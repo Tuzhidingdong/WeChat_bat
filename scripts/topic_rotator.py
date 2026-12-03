@@ -225,8 +225,6 @@ def generate_daily_editorial_plan(
     EDITORIAL_DIR.mkdir(parents=True, exist_ok=True)
     plan_file_acc = EDITORIAL_DIR / f"plan_{today.strftime('%Y%m%d')}_{account_key}.json"
     plan_file_acc.write_text(json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8")
-    plan_file_default = EDITORIAL_DIR / f"plan_{today.strftime('%Y%m%d')}.json"
-    plan_file_default.write_text(json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8")
     print(
         f"[TopicRotator v3.0] Plan generated for '{account_key}': "
         f"Slot 1 LOCKED=[{header_pillar['name']}], "

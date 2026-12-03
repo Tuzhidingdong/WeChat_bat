@@ -131,3 +131,141 @@ def test_no_workers_fails_fast_when_slots_missing(tmp_path: Path, monkeypatch: p
     with pytest.raises(SystemExit) as exc_info:
         run_daily_pipeline(account_name="guoke_lowcarbon", use_workers=False)
     assert exc_info.value.code == 2
+
+
+def test_tiered_grounding_degraded_pass_and_rerender_without_duplicate_header(tmp_path: Path):
+    from scripts.multi_draft_builder import prepare_literature_article
+
+    bundle_path = tmp_path / "full_paper_bundle.json"
+    bundle_data = {
+        "abstract": "Tested at 300 K.",
+        "sections": [{"title": "Results", "paragraphs": ["Yield reached 92.5% at 1.5 V."]}],
+        "figures": [
+            {
+                "fig_id": 1,
+                "subpanels_detected": ["a", "b"],
+                "full_caption": "Fig. 1 | XRD and TEM. a, XRD. b, TEM.",
+                "subpanel_clauses": {"a": "a, XRD.", "b": "b, TEM."},
+            },
+            {
+                "fig_id": 2,
+                "subpanels_detected": ["a", "b"],
+                "full_caption": "Fig. 2 | LSV and EIS. a, LSV. b, EIS.",
+                "subpanel_clauses": {"a": "a, LSV.", "b": "b, EIS."},
+            },
+        ],
+    }
+    bundle_path.write_text(json.dumps(bundle_data, ensure_ascii=False), encoding="utf-8")
+
+    # Missing fig 2 in markdown -> repaired deterministically, re-rendered without duplicating # title or > digest,
+    # and audit_failed=True triggers '[待复核] ' prefix without raising AssertionError.
+    md_body = (
+        "<!-- COLLECTION_PILLAR_ID: literature_manuscript -->\n"
+        "# 独家顶刊精读：测试标题\n\n"
+        "> 导语摘要内容，不应出现在正文重复渲染中。\n\n"
+        "## 1. 研究背景\n\n"
+        "![图 1 ｜ XRD 与 TEM。a，XRD 图谱](https://mmbiz.qpic.cn/fig1.png)\n\n"
+        "实验在 300 K 与 1.5 V 下获得 92.5% 的收率。\n"
+    )
+    art = {
+        "slot": 1,
+        "title": "独家顶刊精读：测试标题",
+        "pillar_id": "literature_manuscript",
+        "bundle_path": str(bundle_path),
+        "figures_cdn_map": {1: "https://mmbiz.qpic.cn/fig1.png", 2: "https://mmbiz.qpic.cn/fig2.png"},
+        "md_body": md_body,
+        "html_body": "<p>stale</p>",
+        "audit_failed": True,
+    }
+
+    html_out = prepare_literature_article(art, "guoke_lowcarbon", idx=0)
+    assert art["title"].startswith("[待复核] ")
+    # Calling again does not duplicate [待复核]
+    prepare_literature_article(art, "guoke_lowcarbon", idx=0)
+    assert not art["title"].startswith("[待复核] [待复核] ")
+    # Re-rendered HTML must not contain duplicate H1 or blockquote digest
+    assert "独家顶刊精读：测试标题" not in html_out
+    assert "导语摘要内容" not in html_out
+    assert "https://mmbiz.qpic.cn/fig2.png" in html_out
+
+
+def test_tiered_grounding_minor_subpanel_flaw_degrades_gracefully(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from scripts import multi_draft_builder
+
+    bundle_path = tmp_path / "full_paper_bundle.json"
+    bundle_path.write_text(
+        json.dumps(
+            {
+                "figures": [
+                    {"fig_id": 1, "subpanels_detected": ["a", "b"], "full_caption": "Fig. 1 | A. a, X. b, Y."},
+                    {"fig_id": 2, "subpanels_detected": ["a"], "full_caption": "Fig. 2 | B. a, Z."},
+                ]
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    def _raise_minor(*args, **kwargs):
+        raise AssertionError("[SUBPANEL_TRUNCATION_VIOLATION] simulated minor tail mismatch")
+
+    monkeypatch.setattr(multi_draft_builder, "auto_repair_and_verify_grounding", _raise_minor)
+    art = {
+        "slot": 1,
+        "title": "论文精读测试",
+        "pillar_id": "literature_manuscript",
+        "bundle_path": str(bundle_path),
+        "figures_cdn_map": {1: "https://mmbiz.qpic.cn/fig1.png", 2: "https://mmbiz.qpic.cn/fig2.png"},
+        "md_body": "# 论文精读测试\n\n![图 1 ｜ A。a，X](https://mmbiz.qpic.cn/fig1.png)\n\n![图 2 ｜ B。a，Z](https://mmbiz.qpic.cn/fig2.png)\n",
+        "html_body": '<img src="https://mmbiz.qpic.cn/fig1.png"><img src="https://mmbiz.qpic.cn/fig2.png">',
+    }
+    multi_draft_builder.prepare_literature_article(art, "guoke_lowcarbon", idx=0)
+    assert art["title"].startswith("[待复核] ")
+
+
+def test_check_numerical_consistency_reads_section_paragraphs():
+    bundle = {
+        "abstract": "",
+        "sections": [
+            {
+                "title": "2. Electrochemical Performance at 350 K",
+                "paragraphs": [
+                    "The cell delivered 185.4 mAh/g over 500 cycles.",
+                    "Retention remained 96.1% after cycling.",
+                ],
+            }
+        ],
+        "figures": [],
+    }
+    md_text = "在 350 K 下，电池比容量为 185.4 mAh/g，循环 500 cycles 后容量保持率为 96.1%。"
+    assert check_numerical_consistency(bundle, md_text) == []
+
+
+def test_legacy_ledger_auto_migration(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.chdir(tmp_path)
+    legacy_path = Path("data/editorial/history_ledger.json")
+    legacy_path.parent.mkdir(parents=True, exist_ok=True)
+    legacy_path.write_text(
+        json.dumps(
+            {
+                "version": "1.0.0",
+                "records": [
+                    {"id": "1", "account": "guoke_lowcarbon", "doi": "10.1000/g1", "title": "Guoke Old"},
+                    {"id": "2", "account": "research_subscription", "doi": "10.1000/r1", "title": "Research Old"},
+                    {"id": "3", "account": "both", "doi": "10.1000/both1", "title": "Shared Seed"},
+                ],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+    guoke_ledger = dedup_checker.load_ledger("guoke_lowcarbon")
+    guoke_dois = {r["doi"] for r in guoke_ledger["records"]}
+    assert guoke_dois == {"10.1000/g1", "10.1000/both1"}
+    assert Path("data/editorial/history_ledger_guoke.json").exists()
+
+    is_dup, _ = dedup_checker.check_duplicate(
+        {"title": "New Title", "html_body": "<p>body</p>", "doi": "10.1000/g1"},
+        "guoke_lowcarbon",
+    )
+    assert is_dup

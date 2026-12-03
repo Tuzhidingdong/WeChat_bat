@@ -31,7 +31,6 @@ from scripts.literature_harvester import LiteratureHarvester, is_whitelisted_jou
 from scripts.literature_pdf_extractor import LiteraturePdfExtractor
 from scripts.literature_typesetter import (
     account_short_key,
-    check_numerical_consistency,
     make_head_cover,
     make_sub_cover,
     stage_and_upload_account_assets,
@@ -324,10 +323,12 @@ def run_daily_pipeline(
     # Step 4.5: Reviewer Audit Verification & Article Assembly
     # -------------------------------------------------------------------------
     report_file = run_dir / "review_report.md"
+    audit_failed = False
     if report_file.exists():
         report_text = report_file.read_text(encoding="utf-8")
         if "AUDIT_STATUS: FAIL" in report_text:
-            print("  [CRITICAL AUDIT ALERT] Reviewer reported AUDIT_STATUS: FAIL!")
+            audit_failed = True
+            print("  [CRITICAL AUDIT ALERT] Reviewer reported AUDIT_STATUS: FAIL! Marking draft for review ([待复核]).")
             for l in report_text.splitlines()[:10]:
                 print(f"    {l}")
         else:
@@ -339,8 +340,6 @@ def run_daily_pipeline(
         if not slot_file.exists() or slot_file.stat().st_size < 50:
             raise RuntimeError(f"[Option A Abort] Slot {idx} markdown file missing or empty in {run_dir}.")
         md_content = slot_file.read_text(encoding="utf-8")
-        if idx == 1:
-            check_numerical_consistency(bundle, md_content)
         plan_item = bundle_plan[idx - 1]
         title, digest, body_md = extract_meta_from_markdown(md_content, plan_item.get("topic_name", f"Slot {idx}"))
         pillar_id = extract_collection_pillar_id(md_content, plan_item.get("collection_pillar_id"))
@@ -382,6 +381,7 @@ def run_daily_pipeline(
             "cdn_url": cov["cdn_url"],
             "cover_name": cov["cover_name"],
             "strict_zero_reuse": not bool(update_appmsgid),
+            "audit_failed": audit_failed,
         })
 
     # -------------------------------------------------------------------------
