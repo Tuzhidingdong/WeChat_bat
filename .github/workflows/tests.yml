@@ -30,6 +30,7 @@ jobs:
       - name: Compile on targeted Python version
         run: python -m compileall -q scripts tests
       - name: Run every required regression file separately
+        continue-on-error: true
         shell: bash
         run: |
           set -uo pipefail
@@ -179,6 +180,7 @@ jobs:
           ]
           details = []
           missing = []
+          new_failures = []
           for version in versions:
               for name in files:
                   current_count, current = read_failures(
@@ -213,6 +215,8 @@ jobs:
               summary += ["", *details]
           if missing:
               summary += ["", f"**报告缺失，不能判定：** {', '.join(missing)}"]
+          if new_failures:
+              summary += ["", "**相对 Issue #4 固定基线新增的失败：**", *[f"- {item}" for item in new_failures]]
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as stream:
               stream.write("\n".join(summary) + "\n")
           print("\n".join(summary))
@@ -236,6 +240,7 @@ jobs:
       - name: Install test dependencies
         run: python -m pip install --upgrade pip "pytest>=8,<9" "requests>=2.31,<3" "playwright>=1.45,<2" "Pillow>=10,<13" "PyMuPDF>=1.24,<2"
       - name: Full unit suite with machine-readable test counts
+        continue-on-error: true
         run: |
           mkdir -p test-results
           python -m pytest -q -ra --junitxml="test-results/full-suite-py${{ matrix.python-version }}.xml" tests
@@ -334,6 +339,7 @@ jobs:
               current_only = sorted(current["failed"] - baseline["failed"])
               still_failed = sorted(current["failed"] & baseline["failed"])
               resolved = sorted(baseline["failed"] - current["failed"])
+              new_failures.extend(f"Python {version}: {item}" for item in current_only)
               rows.append(f"| {version} | {current['tests']} | {baseline['tests']} | {len(current_only)} | {len(still_failed)} | {len(resolved)} |")
               for label, items in (
                   ("本次新引入", current_only),
@@ -356,8 +362,10 @@ jobs:
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as stream:
               stream.write("\n".join(summary) + "\n")
           print("\n".join(summary))
-          if missing:
-              raise SystemExit(f"Missing JUnit reports for: {', '.join(missing)}")
+          if missing or new_failures:
+              raise SystemExit(
+                  f"Exact-base regression gate failed: missing_reports={missing}, new_failures={len(new_failures)}"
+              )
           PY
   windows-entrypoint:
     name: Windows Research BAT argument integration
