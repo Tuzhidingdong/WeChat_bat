@@ -4,7 +4,7 @@
 
 All Worker calls use one shared model-discovery and routing policy. The catalogue is the current project's enabled chat-model list returned by OpenCode itself across configured Providers. Business modules and the CLI Runner must not maintain independent fixed model lists or bypass the central router.
 
-The first runtime integration covers the existing Writer and Reviewer workers. The policy defines Translator, Recovery and Classification roles so later workers can use the same interface; those roles are not described as implemented until their execution paths exist.
+The current runtime integrates Translator, Writer and Reviewer Workers through the shared catalogue and role-routing policy. Recovery and Classification roles remain reserved for later execution paths and are not claimed as implemented here.
 
 ## Catalog discovery and caching
 
@@ -94,7 +94,7 @@ Still to implement:
 
 The Python Controller imports `scripts/opencode_cli_runner.py`, which starts one ordinary `opencode run --standalone --format json` subprocess per Worker. completed-session recovery (`session --standalone export <session-id>`) also uses a private, short-lived Standalone server; they do not attach to or start OpenCode's persistent background service. No Antigravity, MCP host or legacy `opencode_go_worker_core` bridge module is required.
 
-The runtime executable is discovered from `OPENCODE_CLI_PATH` or `PATH`. The Windows launcher stores the resolved executable path in the ignored local `config/windows_runtime.json`. Model IDs from the project-effective catalogue are passed to OpenCode unchanged as exact `provider/model` identifiers after the central role-route authorization check. Every current Translator/Writer/Reviewer call site requests a fresh role-specific session (`session_strategy="new"`). The CLI adapter explicitly rejects `reuse` or `fork` instead of silently ignoring the request; session reuse is not enabled until its context-boundary and recovery rules are implemented and tested.
+The runtime executable is discovered from `OPENCODE_CLI_PATH` or `PATH`. The Windows launcher stores the resolved executable path in the ignored local `config/windows_runtime.json`. Model IDs from the project-effective catalogue are passed to OpenCode unchanged as exact `provider/model` identifiers after the central role-route authorization check. Writer and Reviewer call sites request fresh role-specific sessions. Translator can request an explicit session continuation when continuous-context translation has a verified predecessor; the CLI adapter accepts reuse only with an explicit session ID and rejects unsupported or ambiguous strategies.
 
 Each local Worker Job has a durable directory under `data/runtime/opencode/cli_jobs/<job-id>/`. The Python Controller records the PID and OS process-creation token (to avoid confusing a reused PID with the Worker), role, worker slot, model, session ID, input signature, task SHA-256, complete Worker Agent SHA-256, output paths, exit code, parsed usage and final-result hash. If a crash occurs before the upper-level sidecar receives its Job ID, the next dispatch searches this ledger: an exact unresolved Job is reattached, an exact completed Job is reused, and any conflicting or multiple unresolved Jobs block dispatch. CLI JSONL events are retained locally for troubleshooting; sanitized diagnostic bundles intentionally exclude raw events and task prompts.
 

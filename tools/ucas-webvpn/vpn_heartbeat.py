@@ -20,7 +20,7 @@ from typing import Any, Callable, Dict, Optional
 
 import requests
 
-REPO_ROOT = Path(__file__).resolve().parent.parent
+REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_CONFIG_PATH = REPO_ROOT / "config" / "vpn_heartbeat.json"
 DEFAULT_EXAMPLE_CONFIG_PATH = REPO_ROOT / "config" / "vpn_heartbeat.example.json"
 DEFAULT_STATE_DIR = REPO_ROOT / "data" / "runtime" / "vpn_heartbeat"
