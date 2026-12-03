@@ -1301,54 +1301,49 @@ def recover_subchunk_via_pdf_vision(
                         min_len_ratio=0.50,
                     )
                     if comp_ok:
-                        from scripts.provenance_gate import is_provenance_gate_enabled
-
-                        val = (
-                            validate_translation_chunk(vis_src, vis_zh, provenance_mode=True)
-                            if is_provenance_gate_enabled()
-                            else validate_translation_chunk(vis_src, vis_zh)
+                        # User policy (PR #14 / PR #58): accept the visual model's Chinese
+                        # translation without translation content validation.
+                        res = dict(last_res)
+                        res["elapsed_s"] = round(total_elapsed, 2)
+                        record_vision_outcome(
+                            model_id=mid,
+                            provider_id=cand.get("provider_id"),
+                            success=True,
+                            actual_image_support=True,
+                            elapsed_s=res["elapsed_s"],
+                            quality_note="VISION_TRANSLATION_ACCEPTED",
+                            registry_path=registry_path,
                         )
-                        if val.is_valid:
-                            res = dict(last_res)
-                            res["elapsed_s"] = round(total_elapsed, 2)
-                            record_vision_outcome(
-                                model_id=mid,
-                                success=True,
-                                actual_image_support=True,
-                                elapsed_s=res["elapsed_s"],
-                                quality_note="VALIDATOR_PASS_MULTIPAGE",
-                                registry_path=registry_path,
-                            )
-                            evidence = {
-                                "schema_version": 2,
-                                "sub_id": sub_id,
-                                "recovery_mode": "PDF_VISION_FALLBACK",
-                                "pdf_path": str(pdf_path),
-                                "pdf_sha256": pdf_sha256,
-                                "original_pymupdf_text": sub_text,
-                                "original_pymupdf_sha256": _sha256_text(sub_text),
-                                "visual_source_transcription": vis_src,
-                                "visual_source_sha256": _sha256_text(vis_src),
-                                "visual_translation_zh": vis_zh,
-                                "visual_translation_sha256": _sha256_text(vis_zh),
-                                "completeness_check": comp_report,
-                                "region": region,
-                                "used_png": used_pngs[0],
-                                "used_pngs": used_pngs,
-                                "page_numbers": page_numbers,
-                                "provider": last_res.get("provider"),
-                                "model_id": mid,
-                                "session_id": last_res.get("session_id"),
-                                "called_at": last_res.get("called_at"),
-                                "elapsed_s": res["elapsed_s"],
-                                "usage": last_res.get("usage"),
-                                "validator_reason": val.reason_code,
-                                "attempts": attempts + [{"model_id": mid, "status": "PASS", "elapsed_s": res["elapsed_s"]}],
-                            }
-                            ev_path = out_dir / f"{sub_id}.vision_recovery.json"
-                            ev_path.write_text(json.dumps(evidence, ensure_ascii=False, indent=2), encoding="utf-8")
-                            return evidence
-                        err_cls = f"VALIDATOR_{val.reason_code}"
+                        evidence = {
+                            "schema_version": 2,
+                            "sub_id": sub_id,
+                            "recovery_mode": "PDF_VISION_FALLBACK",
+                            "pdf_path": str(pdf_path),
+                            "pdf_sha256": pdf_sha256,
+                            "original_pymupdf_text": sub_text,
+                            "original_pymupdf_sha256": _sha256_text(sub_text),
+                            "visual_source_transcription": vis_src,
+                            "visual_source_sha256": _sha256_text(vis_src),
+                            "visual_translation_zh": vis_zh,
+                            "visual_translation_sha256": _sha256_text(vis_zh),
+                            "completeness_check": comp_report,
+                            "region": region,
+                            "used_png": used_pngs[0],
+                            "used_pngs": used_pngs,
+                            "page_numbers": page_numbers,
+                            "provider": last_res.get("provider"),
+                            "model_id": mid,
+                            "session_id": last_res.get("session_id"),
+                            "called_at": last_res.get("called_at"),
+                            "elapsed_s": res["elapsed_s"],
+                            "usage": last_res.get("usage"),
+                            "validator_reason": "SKIPPED_BY_USER_REQUEST",
+                            "vision_translation_unvalidated": True,
+                            "attempts": attempts + [{"model_id": mid, "status": "PASS", "elapsed_s": res["elapsed_s"]}],
+                        }
+                        ev_path = out_dir / f"{sub_id}.vision_recovery.json"
+                        ev_path.write_text(json.dumps(evidence, ensure_ascii=False, indent=2), encoding="utf-8")
+                        return evidence
                     else:
                         err_cls = f"INCOMPLETE_TRANSCRIPTION_{comp_report.get('reason')}"
             res = dict(last_res)
@@ -1387,51 +1382,46 @@ def recover_subchunk_via_pdf_vision(
                     if not comp_ok:
                         err_cls = f"INCOMPLETE_TRANSCRIPTION_{comp_report.get('reason')}"
                         continue
-                    from scripts.provenance_gate import is_provenance_gate_enabled
-
-                    val = (
-                        validate_translation_chunk(vis_src, vis_zh, provenance_mode=True)
-                        if is_provenance_gate_enabled()
-                        else validate_translation_chunk(vis_src, vis_zh)
+                    # User policy (PR #14 / PR #58): accept the visual model's Chinese
+                    # translation without translation content validation.
+                    record_vision_outcome(
+                        model_id=mid,
+                        provider_id=cand.get("provider_id"),
+                        success=True,
+                        actual_image_support=True,
+                        elapsed_s=res["elapsed_s"],
+                        quality_note="VISION_TRANSLATION_ACCEPTED",
+                        registry_path=registry_path,
                     )
-                    if val.is_valid:
-                        record_vision_outcome(
-                            model_id=mid,
-                            success=True,
-                            actual_image_support=True,
-                            elapsed_s=res["elapsed_s"],
-                            quality_note="VALIDATOR_PASS",
-                            registry_path=registry_path,
-                        )
-                        evidence = {
-                            "schema_version": 2,
-                            "sub_id": sub_id,
-                            "recovery_mode": "PDF_VISION_FALLBACK",
-                            "pdf_path": str(pdf_path),
-                            "pdf_sha256": pdf_sha256,
-                            "original_pymupdf_text": sub_text,
-                            "original_pymupdf_sha256": _sha256_text(sub_text),
-                            "visual_source_transcription": vis_src,
-                            "visual_source_sha256": _sha256_text(vis_src),
-                            "visual_translation_zh": vis_zh,
-                            "visual_translation_sha256": _sha256_text(vis_zh),
-                            "completeness_check": comp_report,
-                            "region": region,
-                            "used_png": str(png_path),
-                            "page_numbers": page_numbers,
-                            "provider": res["provider"],
-                            "model_id": mid,
-                            "session_id": res["session_id"],
-                            "called_at": res["called_at"],
-                            "elapsed_s": res["elapsed_s"],
-                            "usage": res["usage"],
-                            "validator_reason": val.reason_code,
-                            "attempts": attempts + [{"model_id": mid, "status": "PASS", "elapsed_s": res["elapsed_s"]}],
-                        }
-                        ev_path = out_dir / f"{sub_id}.vision_recovery.json"
-                        ev_path.write_text(json.dumps(evidence, ensure_ascii=False, indent=2), encoding="utf-8")
-                        return evidence
-                    err_cls = f"VALIDATOR_{val.reason_code}"
+                    evidence = {
+                        "schema_version": 2,
+                        "sub_id": sub_id,
+                        "recovery_mode": "PDF_VISION_FALLBACK",
+                        "pdf_path": str(pdf_path),
+                        "pdf_sha256": pdf_sha256,
+                        "original_pymupdf_text": sub_text,
+                        "original_pymupdf_sha256": _sha256_text(sub_text),
+                        "visual_source_transcription": vis_src,
+                        "visual_source_sha256": _sha256_text(vis_src),
+                        "visual_translation_zh": vis_zh,
+                        "visual_translation_sha256": _sha256_text(vis_zh),
+                        "completeness_check": comp_report,
+                        "region": region,
+                        "used_png": str(png_path),
+                        "page_numbers": page_numbers,
+                        "provider": res["provider"],
+                        "model_id": mid,
+                        "session_id": res["session_id"],
+                        "called_at": res["called_at"],
+                        "elapsed_s": res["elapsed_s"],
+                        "usage": res["usage"],
+                        "validator_reason": "SKIPPED_BY_USER_REQUEST",
+                        "vision_translation_unvalidated": True,
+                        "attempts": attempts + [{"model_id": mid, "status": "PASS", "elapsed_s": res["elapsed_s"]}],
+                    }
+                    ev_path = out_dir / f"{sub_id}.vision_recovery.json"
+                    ev_path.write_text(json.dumps(evidence, ensure_ascii=False, indent=2), encoding="utf-8")
+                    return evidence
                 else:
                     err_cls = _classify_cli_failure(
                         res["returncode"], res["timeout_hit"], res["errors"], res["assistant_text"], res["stderr_tail"]
