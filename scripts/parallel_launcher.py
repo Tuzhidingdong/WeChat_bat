@@ -156,12 +156,14 @@ def validate_source_configuration(
         profile = Path(raw).expanduser()
         if not profile.is_absolute():
             profile = source_root / profile
-        profile = profile.resolve()
+        # Keep the configured absolute path spelling for the deployed account config.
+        # resolve() may rewrite a Windows user path to its 8.3 alias or canonical casing.
+        profile = profile.absolute()
         if not profile.is_dir():
             raise CoordinatorError(f"Configured Edge Profile directory is unavailable for {account_key}.")
         profiles[account_key] = profile
 
-    selected_profiles = list(profiles.values())
+    selected_profiles = [profile.resolve() for profile in profiles.values()]
     for index, first in enumerate(selected_profiles):
         for second in selected_profiles[index + 1:]:
             if first == second or first in second.parents or second in first.parents:
@@ -331,19 +333,20 @@ def prepare_instance(
         configured = Path(str(account_cfg["profile_dir"])).expanduser()
         if not configured.is_absolute():
             configured = source / configured
-        resolved = configured.resolve()
-        if not resolved.is_dir():
+        configured = configured.absolute()
+        if not configured.is_dir():
             if key == account_key:
                 raise CoordinatorError(f"Configured Edge Profile directory is unavailable for {key}.")
             continue
-        account_profiles[key] = resolved
+        account_profiles[key] = configured
     if account_key not in account_profiles:
         raise CoordinatorError(f"Configured Edge Profile directory is unavailable for {account_key}.")
     for profile in account_profiles.values():
+        resolved_profile = profile.resolve()
         if (
-            runtime_root == profile
-            or runtime_root in profile.parents
-            or profile in runtime_root.parents
+            runtime_root == resolved_profile
+            or runtime_root in resolved_profile.parents
+            or resolved_profile in runtime_root.parents
         ):
             raise CoordinatorError(
                 "Parallel runtime root overlaps an Edge Profile; refusing to write into or above a Profile."
@@ -373,7 +376,7 @@ def prepare_instance(
         instance_root,
         dirs_exist_ok=True,
         ignore=lambda directory, names: _ignore_source(
-            source, set(account_profiles.values()), directory, names
+            source, {profile.resolve() for profile in account_profiles.values()}, directory, names
         ),
     )
     # Keep only the two existing restricted Worker policy files. No OpenCode
