@@ -31,6 +31,7 @@ from scripts.literature_harvester import LiteratureHarvester, is_whitelisted_jou
 from scripts.literature_pdf_extractor import LiteraturePdfExtractor
 from scripts.literature_typesetter import (
     account_short_key,
+    check_numerical_consistency,
     make_head_cover,
     make_sub_cover,
     stage_and_upload_account_assets,
@@ -38,7 +39,7 @@ from scripts.literature_typesetter import (
     synthesize_pure_zh_headline,
     truncate_wechat_title,
 )
-from scripts.dedup_checker import check_duplicate, load_ledger
+from scripts.dedup_checker import check_duplicate, load_ledger, resolve_ledger_path
 
 
 def slugify(text: str) -> str:
@@ -110,14 +111,17 @@ def resolve_stage1_paper(
     """Resolves or harvests a brand-new Stage 1 research paper (Subscription via WebVPN or OA)
     sorted by publication_date:desc and strictly absent from history_ledger.json.
     """
-    harvester = LiteratureHarvester()
+    acc_short = account_short_key(account_name)
+    cache_dir = Path("data/literature_cache") / acc_short
+    ledger_path = resolve_ledger_path(account_name)
+    harvester = LiteratureHarvester(cache_dir=str(cache_dir), ledger_path=str(ledger_path))
     rec = harvester.discover_and_download_fresh_paper(
         account_key=account_name,
         preferred_domain_tag=preferred_domain_tag,
         min_figures=3,
     )
     doi = rec["doi"]
-    paper_dir = Path(rec.get("folder") or (Path("data/literature_cache") / slugify(doi)))
+    paper_dir = Path(rec.get("folder") or (cache_dir / slugify(doi)))
     return doi, paper_dir, rec
 
 
@@ -138,6 +142,21 @@ def run_daily_pipeline(
 
     run_dir = Path(f"data/daily_runs/{today_str}/{account_name}")
     run_dir.mkdir(parents=True, exist_ok=True)
+
+    if not use_workers:
+        missing_slots = [
+            f"slot{idx}.md"
+            for idx in range(1, 5)
+            if not (run_dir / f"slot{idx}.md").exists()
+            or (run_dir / f"slot{idx}.md").stat().st_size < 50
+        ]
+        if missing_slots:
+            print(
+                f"[--no-workers Abort] Missing or empty pre-authored markdown file(s) in {run_dir}: "
+                f"{', '.join(missing_slots)}.\n"
+                f"Please prepare slot1.md..slot4.md in {run_dir} before running with --no-workers."
+            )
+            raise SystemExit(2)
 
     # -------------------------------------------------------------------------
     # Step 1: UCB Topic Selection + Stage 1 Ultra-Recent Literature Discovery
@@ -320,6 +339,8 @@ def run_daily_pipeline(
         if not slot_file.exists() or slot_file.stat().st_size < 50:
             raise RuntimeError(f"[Option A Abort] Slot {idx} markdown file missing or empty in {run_dir}.")
         md_content = slot_file.read_text(encoding="utf-8")
+        if idx == 1:
+            check_numerical_consistency(bundle, md_content)
         plan_item = bundle_plan[idx - 1]
         title, digest, body_md = extract_meta_from_markdown(md_content, plan_item.get("topic_name", f"Slot {idx}"))
         pillar_id = extract_collection_pillar_id(md_content, plan_item.get("collection_pillar_id"))
@@ -355,6 +376,7 @@ def run_daily_pipeline(
             "doi": art_doi,
             "md_body": md_content,
             "bundle_path": b_path,
+            "figures_cdn_map": fig_cdn_map if idx == 1 else {},
             "html_body": html_body,
             "file_id": cov["file_id"],
             "cdn_url": cov["cdn_url"],

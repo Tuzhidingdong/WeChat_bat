@@ -13,12 +13,27 @@ Guarantees:
 from __future__ import annotations
 import json
 import hashlib
+import os
 import re
 from pathlib import Path
 from datetime import datetime
 from typing import Optional
 
 LEDGER_PATH = Path("data/editorial/history_ledger.json")
+
+
+def resolve_ledger_path(account_name: Optional[str] = None) -> Path:
+    """Resolve the history ledger file path, isolating per account when specified."""
+    if not account_name:
+        return LEDGER_PATH
+    lower = account_name.strip().lower()
+    if "guoke" in lower:
+        short_key = "guoke"
+    elif "research" in lower or "chenghue" in lower:
+        short_key = "chenghue"
+    else:
+        short_key = re.sub(r"[^a-z0-9_-]", "_", lower).strip("_") or "default"
+    return Path(f"data/editorial/history_ledger_{short_key}.json")
 
 def _normalize_text(text: str) -> str:
     """Removes HTML tags, spaces, and punctuations for pure textual comparison."""
@@ -64,30 +79,37 @@ def _title_similarity(t1: str, t2: str) -> float:
         
     return max(j_raw, j_clean, overlap * 0.95)
 
-def load_ledger() -> dict:
-    if not LEDGER_PATH.exists():
-        LEDGER_PATH.parent.mkdir(parents=True, exist_ok=True)
+def load_ledger(account_name: Optional[str] = None) -> dict:
+    path = resolve_ledger_path(account_name)
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
         initial_data = {
             "version": "1.0.0",
             "description": "WeChat Publishing History Ledger for Zero-Duplicate Enforcement",
             "records": []
         }
-        LEDGER_PATH.write_text(json.dumps(initial_data, indent=2, ensure_ascii=False), encoding="utf-8")
+        path.write_text(json.dumps(initial_data, indent=2, ensure_ascii=False), encoding="utf-8")
         return initial_data
     try:
-        return json.loads(LEDGER_PATH.read_text(encoding="utf-8"))
+        return json.loads(path.read_text(encoding="utf-8"))
     except Exception:
         return {"version": "1.0.0", "records": []}
 
-def save_ledger(data: dict):
-    LEDGER_PATH.parent.mkdir(parents=True, exist_ok=True)
-    LEDGER_PATH.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+
+def save_ledger(data: dict, account_name: Optional[str] = None) -> Path:
+    path = resolve_ledger_path(account_name)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp_path = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    tmp_path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
+    os.replace(tmp_path, path)
+    return path
+
 
 def check_duplicate(article: dict, account_name: str, ignore_appmsgid: Optional[str | int] = None) -> tuple[bool, str]:
     """Checks a candidate article against historical ledger.
     Returns (is_duplicate: bool, reason: str).
     """
-    ledger = load_ledger()
+    ledger = load_ledger(account_name)
     records = ledger.get("records", [])
     
     cand_title = article.get("title", "").strip()
@@ -149,7 +171,7 @@ def check_duplicate(article: dict, account_name: str, ignore_appmsgid: Optional[
 
 def record_draft_batch(account_name: str, articles: list[dict], appmsgid: int | str):
     """Appends newly generated/ingested articles to the history ledger."""
-    ledger = load_ledger()
+    ledger = load_ledger(account_name)
     records = ledger.setdefault("records", [])
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     
@@ -185,8 +207,8 @@ def record_draft_batch(account_name: str, articles: list[dict], appmsgid: int | 
         }
         records.append(record)
         
-    save_ledger(ledger)
-    print(f"[Ledger] Recorded {len(articles)} articles into {LEDGER_PATH} for account '{account_name}'.")
+    saved_path = save_ledger(ledger, account_name)
+    print(f"[Ledger] Recorded {len(articles)} articles into {saved_path} for account '{account_name}'.")
 
 def initialize_seed_records():
     """Seeds the ledger with all past papers/articles so they can never be re-used."""

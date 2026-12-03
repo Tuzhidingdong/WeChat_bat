@@ -12,7 +12,8 @@ from pathlib import Path
 from playwright.sync_api import sync_playwright
 from scripts.dedup_checker import check_duplicate, record_draft_batch
 from scripts.collections import ensure_publication_footer
-from scripts.literature_typesetter import verify_grounding_assertions
+from scripts.literature_typesetter import auto_repair_and_verify_grounding, check_numerical_consistency
+from scripts.render_wechat import render
 
 def build_multi_article_draft(account_name: str, articles: list[dict], update_appmsgid: Optional[str | int] = None) -> dict:
     """Builds and saves a multi-article bundle (up to 8, standard 4) into the specified account."""
@@ -80,6 +81,28 @@ def build_multi_article_draft(account_name: str, articles: list[dict], update_ap
             art_title = art.get("title", "")
             art_content = art.get("html_body", "")
             if idx == 0 or "论文精读" in art_title or "顶刊直译" in art_title or "【论文精读】" in art_content:
+                bundle_path = art.get("bundle_path")
+                md_body = art.get("md_body", "")
+                bundle_obj = None
+                if bundle_path and Path(bundle_path).exists():
+                    bundle_obj = json.loads(Path(bundle_path).read_text(encoding="utf-8"))
+                    if md_body:
+                        repaired_md = auto_repair_and_verify_grounding(
+                            bundle_obj,
+                            md_body,
+                            fig_cdn_map=art.get("figures_cdn_map"),
+                        )
+                        if repaired_md != md_body:
+                            art["md_body"] = repaired_md
+                            art_content = render(
+                                repaired_md,
+                                metadata={
+                                    "account_key": account_name,
+                                    "pillar_id": art.get("pillar_id") or "scientific_agents",
+                                },
+                            )
+                        check_numerical_consistency(bundle_obj, repaired_md)
+
                 in_article_figs = re.findall(r'<img[^>]+src=["\'](https?://[^"\']+)["\']', art_content)
                 if len(in_article_figs) < 2:
                     raise AssertionError(
@@ -89,18 +112,13 @@ def build_multi_article_draft(account_name: str, articles: list[dict], update_ap
                         f"Stage 2 (native PyMuPDF figure extraction), and Stage 3 (figure CDN upload + faithful translation typesetting). "
                         f"Pure-text shortcuts or omitting figures is strictly prohibited by specification!"
                     )
-                bundle_path = art.get("bundle_path")
-                md_body = art.get("md_body", "")
-                if bundle_path and Path(bundle_path).exists():
-                    bundle_obj = json.loads(Path(bundle_path).read_text(encoding="utf-8"))
+                if bundle_obj is not None:
                     expected_fig_cnt = len(bundle_obj.get("figures", []))
                     if len(in_article_figs) != expected_fig_cnt:
                         raise AssertionError(
                             f"[FIGURE COUNT MISMATCH] Slot {idx+1} HTML contains {len(in_article_figs)} <img> tags, "
                             f"but Stage 2 bundle has {expected_fig_cnt} figures!"
                         )
-                    if md_body:
-                        verify_grounding_assertions(bundle_obj, md_body)
 
             # Hard Security Assertion 3: Anti-Duplicate & Zero Historical Data Reuse Gate!
             pillar_id = str(art.get("pillar_id") or "").strip()

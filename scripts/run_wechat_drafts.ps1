@@ -59,7 +59,7 @@ Add-Content -Path $LogFile -Value "=============================================
 Add-Content -Path $LogFile -Value "  WeChat Draft Run [$Account] @ $Timestamp" -Encoding UTF8
 Add-Content -Path $LogFile -Value "========================================================" -Encoding UTF8
 
-$PyArgs = @("scripts\run_daily_draft.py", "--account", $Account)
+$PyArgs = @("-m", "scripts.run_daily_draft", "--account", $Account)
 if ($NoWorkers) { $PyArgs += "--no-workers" }
 if ($ForceFreshHarvest) { $PyArgs += "--force-fresh-harvest" }
 if ($UpdateAppMsgId) { $PyArgs += @("--update-appmsgid", $UpdateAppMsgId) }

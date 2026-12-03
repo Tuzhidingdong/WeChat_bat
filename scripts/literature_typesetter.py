@@ -585,3 +585,67 @@ def auto_repair_and_verify_grounding(
     verify_grounding_assertions(bundle, repaired_md)
     return repaired_md
 
+
+_UNIT_NUMBER_RE = re.compile(
+    r"(?<![A-Za-z0-9.])(-?\d+(?:\.\d+)?)\s*"
+    r"(mAh\s*/?\s*g|m2/g|m²/g|F/g|S/cm|wt\s*%|at\s*%|°C|℃|meV|eV|GPa|MPa|kJ|"
+    r"mV|mA|mW|nm|μm|um|pm|Å|bar|atm|min|ms|ns|ps|cycles|K|V|A|W|h|%|次|圈)"
+    r"(?![A-Za-z])"
+)
+_BARE_NUMBER_RE = re.compile(r"-?\d+(?:\.\d+)?")
+
+
+def _normalize_numeric_token(raw: str) -> str:
+    try:
+        val = float(raw)
+        if val.is_integer():
+            return str(int(val))
+        return f"{val:g}"
+    except ValueError:
+        return raw
+
+
+def check_numerical_consistency(bundle: dict, md_text: str) -> list[str]:
+    """Non-blocking spot check comparing unit-bearing numbers in translated Markdown
+    against numbers present in the Stage 2 extracted bundle. Prints warnings only."""
+    try:
+        clean_md = re.sub(r"https?://[^\s\)\]]+", " ", md_text)
+        clean_md = re.sub(r"10\.\d{4,9}/[-._;()/:A-Za-z0-9]+", " ", clean_md)
+
+        source_chunks = [str(bundle.get("abstract", ""))]
+        for sec in bundle.get("sections", []) or []:
+            if isinstance(sec, dict):
+                source_chunks.append(str(sec.get("text", "")) or str(sec.get("content", "")))
+            else:
+                source_chunks.append(str(sec))
+        if bundle.get("full_text"):
+            source_chunks.append(str(bundle.get("full_text")))
+        for fig in bundle.get("figures", []) or []:
+            source_chunks.append(str(fig.get("full_caption", "")))
+        source_text = "\n".join(source_chunks)
+
+        if not source_text.strip():
+            return []
+
+        source_nums = {_normalize_numeric_token(m) for m in _BARE_NUMBER_RE.findall(source_text)}
+        mismatches: list[str] = []
+        seen: set[str] = set()
+        for num_str, unit in _UNIT_NUMBER_RE.findall(clean_md):
+            norm = _normalize_numeric_token(num_str)
+            token = f"{num_str}{unit}"
+            if norm not in source_nums and token not in seen:
+                seen.add(token)
+                mismatches.append(token)
+
+        if mismatches:
+            preview = ", ".join(mismatches[:10])
+            extra = f" (+{len(mismatches) - 10} more)" if len(mismatches) > 10 else ""
+            print(
+                f"  [Numeric Spot-Check WARNING] {len(mismatches)} unit-bearing value(s) in translation "
+                f"not directly matched in Stage 2 source text: {preview}{extra}"
+            )
+        return mismatches
+    except Exception as exc:
+        print(f"  [Numeric Spot-Check WARNING] Check skipped due to error: {exc}")
+        return []
+

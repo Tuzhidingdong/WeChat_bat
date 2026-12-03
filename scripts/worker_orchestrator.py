@@ -4,6 +4,7 @@ File-Drop pattern: drafts are written directly to disk to eliminate Supervisor o
 Upgraded with Stage 2 -> Stage 3 Grounded Figure & Verbatim Caption Injection for Slot 1.
 """
 from __future__ import annotations
+import contextlib
 import sys
 import os
 import json
@@ -12,11 +13,21 @@ import re
 from pathlib import Path
 from datetime import datetime
 
+if os.name == "nt":
+    import msvcrt
+else:
+    import fcntl
+
+
 def count_chinese_chars(text: str) -> int:
     """Counts Chinese characters (CJK Unified Ideographs)."""
     return len(re.findall(r"[\u4e00-\u9fff]", text))
 
-OPENCODE_BRIDGE_DIR = Path(r"E:\AI_Confinguration\opencode-go-bridge")
+
+DEFAULT_OPENCODE_BRIDGE_DIR = r"E:\AI_Confinguration\opencode-go-bridge"
+OPENCODE_BRIDGE_DIR = Path(
+    os.getenv("OPENCODE_BRIDGE_DIR") or DEFAULT_OPENCODE_BRIDGE_DIR
+)
 if OPENCODE_BRIDGE_DIR.exists():
     sys.path.insert(0, str(OPENCODE_BRIDGE_DIR))
 
@@ -25,6 +36,62 @@ try:
     HAS_OPENCODE = True
 except ImportError:
     HAS_OPENCODE = False
+
+BRIDGE_LOCK_PATH = Path("data/locks/opencode_bridge.lock")
+
+
+@contextlib.contextmanager
+def opencode_bridge_lock(
+    timeout_seconds: float = 900.0,
+    poll_interval: float = 2.0,
+    lock_path: Path | None = None,
+):
+    """Cross-process Windows/POSIX file lock to serialize opencode-go-bridge calls."""
+    target = lock_path or BRIDGE_LOCK_PATH
+    target.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(str(target), os.O_CREAT | os.O_RDWR, 0o666)
+    acquired = False
+    deadline = time.monotonic() + timeout_seconds
+    try:
+        if os.name == "nt":
+            if os.fstat(fd).st_size == 0:
+                os.write(fd, b"0")
+            while True:
+                try:
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+                    acquired = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(
+                            f"Timed out after {timeout_seconds:.1f}s waiting for opencode-go-bridge lock ({target})"
+                        )
+                    time.sleep(poll_interval)
+        else:
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    acquired = True
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise TimeoutError(
+                            f"Timed out after {timeout_seconds:.1f}s waiting for opencode-go-bridge lock ({target})"
+                        )
+                    time.sleep(poll_interval)
+        yield
+    finally:
+        if acquired:
+            try:
+                if os.name == "nt":
+                    os.lseek(fd, 0, os.SEEK_SET)
+                    msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+                else:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        os.close(fd)
 
 # Available free models in OpenCode Go catalog.
 FREE_MODELS = [
@@ -131,69 +198,70 @@ Do NOT output large blocks of text in your reply message. Simply confirm the fil
     cascade_chain = [preferred_model] + [m for m in FREE_MODELS if m != preferred_model]
     last_error = ""
 
-    for attempt_idx, model_id in enumerate(cascade_chain, 1):
-        job_id = None
-        try:
-            print(f"  [Worker Writer Attempt {attempt_idx}/{len(cascade_chain)}] Trying free model '{model_id}' for Slot {slot_num}...")
-            start_res = core.CLIENT.start_worker(
-                raw_root=project_root,
-                role="writer",
-                task=prompt,
-                model_id=model_id,
-                worker_slot=f"writer_slot_{slot_num}",
-                session_strategy="new",
-                allow_over_limit=True,
-            )
-            job_id = start_res.get("job_id")
-            if not job_id:
-                last_error = str(start_res)
-                continue
+    with opencode_bridge_lock():
+        for attempt_idx, model_id in enumerate(cascade_chain, 1):
+            job_id = None
+            try:
+                print(f"  [Worker Writer Attempt {attempt_idx}/{len(cascade_chain)}] Trying free model '{model_id}' for Slot {slot_num}...")
+                start_res = core.CLIENT.start_worker(
+                    raw_root=project_root,
+                    role="writer",
+                    task=prompt,
+                    model_id=model_id,
+                    worker_slot=f"writer_slot_{slot_num}",
+                    session_strategy="new",
+                    allow_over_limit=True,
+                )
+                job_id = start_res.get("job_id")
+                if not job_id:
+                    last_error = str(start_res)
+                    continue
 
-            deadline = time.monotonic() + timeout_seconds
-            term_res = {}
-            st = None
-            while time.monotonic() < deadline:
-                remaining = max(1, int(deadline - time.monotonic()))
-                chunk_wait = min(remaining, 45)
-                wait_info = core.CLIENT.wait_result(job_id=job_id, raw_root=project_root, timeout_seconds=chunk_wait, poll_interval=3.0)
-                st = wait_info.get("state") or wait_info.get("terminal_state")
+                deadline = time.monotonic() + timeout_seconds
+                term_res = {}
+                st = None
+                while time.monotonic() < deadline:
+                    remaining = max(1, int(deadline - time.monotonic()))
+                    chunk_wait = min(remaining, 45)
+                    wait_info = core.CLIENT.wait_result(job_id=job_id, raw_root=project_root, timeout_seconds=chunk_wait, poll_interval=3.0)
+                    st = wait_info.get("state") or wait_info.get("terminal_state")
+                    file_text = output_file.read_text(encoding="utf-8", errors="ignore") if output_file.exists() else ""
+                    cn_count = count_chinese_chars(file_text)
+                    file_ok = output_file.exists() and cn_count >= min_chars and ("# " in file_text)
+                    if st in ("completed", "failed", "interrupted") or file_ok:
+                        term_res = core.CLIENT.job_result(job_id=job_id, raw_root=project_root)
+                        st = term_res.get("state") or term_res.get("terminal_state") or st
+                        break
+
                 file_text = output_file.read_text(encoding="utf-8", errors="ignore") if output_file.exists() else ""
                 cn_count = count_chinese_chars(file_text)
                 file_ok = output_file.exists() and cn_count >= min_chars and ("# " in file_text)
-                if st in ("completed", "failed", "interrupted") or file_ok:
-                    term_res = core.CLIENT.job_result(job_id=job_id, raw_root=project_root)
-                    st = term_res.get("state") or term_res.get("terminal_state") or st
-                    break
-
-            file_text = output_file.read_text(encoding="utf-8", errors="ignore") if output_file.exists() else ""
-            cn_count = count_chinese_chars(file_text)
-            file_ok = output_file.exists() and cn_count >= min_chars and ("# " in file_text)
-            if (st == "completed" or file_ok) and file_ok:
-                print(f"  [Worker Writer SUCCESS] Article authored by {model_id} ({output_file.stat().st_size} bytes, {cn_count} Chinese chars)!")
-                return {
-                    "success": True,
-                    "job_id": job_id,
-                    "model": model_id,
-                    "terminal_state": "completed",
-                    "output_file": str(output_file),
-                    "usage": term_res.get("usage_so_far", term_res.get("usage", {}))
-                }
-            else:
-                last_error = f"State: {st}, file_exists: {output_file.exists()}, size: {output_file.stat().st_size if output_file.exists() else 0}"
-                print(f"    [Worker Writer Non-Terminal with {model_id}]: {last_error}")
+                if (st == "completed" or file_ok) and file_ok:
+                    print(f"  [Worker Writer SUCCESS] Article authored by {model_id} ({output_file.stat().st_size} bytes, {cn_count} Chinese chars)!")
+                    return {
+                        "success": True,
+                        "job_id": job_id,
+                        "model": model_id,
+                        "terminal_state": "completed",
+                        "output_file": str(output_file),
+                        "usage": term_res.get("usage_so_far", term_res.get("usage", {}))
+                    }
+                else:
+                    last_error = f"State: {st}, file_exists: {output_file.exists()}, size: {output_file.stat().st_size if output_file.exists() else 0}"
+                    print(f"    [Worker Writer Non-Terminal with {model_id}]: {last_error}")
+                    if job_id:
+                        try:
+                            core.CLIENT.cancel_worker(job_id=job_id, raw_root=project_root)
+                        except Exception:
+                            pass
+            except Exception as e:
+                last_error = str(e)
+                print(f"    [Worker Writer Exception with {model_id}]: {e}")
                 if job_id:
                     try:
                         core.CLIENT.cancel_worker(job_id=job_id, raw_root=project_root)
                     except Exception:
                         pass
-        except Exception as e:
-            last_error = str(e)
-            print(f"    [Worker Writer Exception with {model_id}]: {e}")
-            if job_id:
-                try:
-                    core.CLIENT.cancel_worker(job_id=job_id, raw_root=project_root)
-                except Exception:
-                    pass
 
     return {"success": False, "error": f"All free models exhausted. Last error: {last_error}"}
 
@@ -230,61 +298,62 @@ Do NOT execute shell commands."""
     cascade_chain = [preferred_model] + [m for m in FREE_MODELS if m != preferred_model]
     last_error = ""
 
-    for attempt_idx, model_id in enumerate(cascade_chain, 1):
-        job_id = None
-        try:
-            start_res = core.CLIENT.start_worker(
-                raw_root=project_root,
-                role="reviewer",
-                task=prompt,
-                model_id=model_id,
-                worker_slot="lead_reviewer",
-                session_strategy="new",
-                allow_over_limit=True,
-            )
-            job_id = start_res.get("job_id")
-            if not job_id:
-                last_error = str(start_res)
-                continue
+    with opencode_bridge_lock():
+        for attempt_idx, model_id in enumerate(cascade_chain, 1):
+            job_id = None
+            try:
+                start_res = core.CLIENT.start_worker(
+                    raw_root=project_root,
+                    role="reviewer",
+                    task=prompt,
+                    model_id=model_id,
+                    worker_slot="lead_reviewer",
+                    session_strategy="new",
+                    allow_over_limit=True,
+                )
+                job_id = start_res.get("job_id")
+                if not job_id:
+                    last_error = str(start_res)
+                    continue
 
-            deadline = time.monotonic() + timeout_seconds
-            term_res = {}
-            st = None
-            while time.monotonic() < deadline:
-                remaining = max(1, int(deadline - time.monotonic()))
-                chunk_wait = min(remaining, 45)
-                wait_info = core.CLIENT.wait_result(job_id=job_id, raw_root=project_root, timeout_seconds=chunk_wait, poll_interval=3.0)
-                st = wait_info.get("state") or wait_info.get("terminal_state")
+                deadline = time.monotonic() + timeout_seconds
+                term_res = {}
+                st = None
+                while time.monotonic() < deadline:
+                    remaining = max(1, int(deadline - time.monotonic()))
+                    chunk_wait = min(remaining, 45)
+                    wait_info = core.CLIENT.wait_result(job_id=job_id, raw_root=project_root, timeout_seconds=chunk_wait, poll_interval=3.0)
+                    st = wait_info.get("state") or wait_info.get("terminal_state")
+                    rep_ok = report_file.exists() and report_file.stat().st_size > 30
+                    if st in ("completed", "failed", "interrupted") or rep_ok:
+                        term_res = core.CLIENT.job_result(job_id=job_id, raw_root=project_root)
+                        st = term_res.get("state") or term_res.get("terminal_state") or st
+                        break
+
                 rep_ok = report_file.exists() and report_file.stat().st_size > 30
-                if st in ("completed", "failed", "interrupted") or rep_ok:
-                    term_res = core.CLIENT.job_result(job_id=job_id, raw_root=project_root)
-                    st = term_res.get("state") or term_res.get("terminal_state") or st
-                    break
-
-            rep_ok = report_file.exists() and report_file.stat().st_size > 30
-            if (st == "completed" or rep_ok) and report_file.exists():
-                return {
-                    "success": True,
-                    "job_id": job_id,
-                    "model": model_id,
-                    "terminal_state": "completed",
-                    "report_file": str(report_file),
-                    "usage": term_res.get("usage_so_far", term_res.get("usage", {}))
-                }
-            else:
-                last_error = f"State: {st}, report_exists: {report_file.exists()}"
+                if (st == "completed" or rep_ok) and report_file.exists():
+                    return {
+                        "success": True,
+                        "job_id": job_id,
+                        "model": model_id,
+                        "terminal_state": "completed",
+                        "report_file": str(report_file),
+                        "usage": term_res.get("usage_so_far", term_res.get("usage", {}))
+                    }
+                else:
+                    last_error = f"State: {st}, report_exists: {report_file.exists()}"
+                    if job_id:
+                        try:
+                            core.CLIENT.cancel_worker(job_id=job_id, raw_root=project_root)
+                        except Exception:
+                            pass
+            except Exception as e:
+                last_error = str(e)
                 if job_id:
                     try:
                         core.CLIENT.cancel_worker(job_id=job_id, raw_root=project_root)
                     except Exception:
                         pass
-        except Exception as e:
-            last_error = str(e)
-            if job_id:
-                try:
-                    core.CLIENT.cancel_worker(job_id=job_id, raw_root=project_root)
-                except Exception:
-                    pass
 
     return {"success": False, "error": f"All free models exhausted for reviewer. Last error: {last_error}"}
 
