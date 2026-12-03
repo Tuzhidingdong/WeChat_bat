@@ -583,8 +583,8 @@ class GlobalWorkerCoordinatorTests(unittest.TestCase):
         provider_wait, provider_reason = self.coordinator.cooldown_remaining("provider", "provider")
         self.assertGreater(model_wait, 0)
         self.assertGreater(provider_wait, model_wait)
-        self.assertEqual(model_reason, "empty")
-        self.assertEqual(provider_reason, "429")
+        self.assertEqual(model_reason, "EMPTY_OUTPUT")
+        self.assertEqual(provider_reason, "HTTP_429")
 
     def test_corrupt_database_fails_closed(self) -> None:
         from scripts.global_worker_coordinator import CoordinatorUnavailable
