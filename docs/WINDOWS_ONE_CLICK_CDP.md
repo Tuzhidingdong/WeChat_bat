@@ -23,7 +23,13 @@
 
 ## 预检
 
-双击 `Preflight_WeChat_Drafts.bat`（或运行 `python scripts/run_autonomous.py --preflight-only`）。
+在仓库根目录运行以下命令进行只读预检（不会启动 Worker 或创建草稿）：
+
+```powershell
+.\scripts\Run_WeChat_Drafts.ps1 -Mode preflight -Account all
+```
+
+单账号预检时，将 `-Account all` 替换为 `guoke_lowcarbon` 或 `research_subscription`。仓库不提供单独的 `Preflight_WeChat_Drafts.bat`。
 
 预检验证（不启动 Worker、不创建草稿）：
 - Python / 本地 runtime 配置
@@ -47,11 +53,24 @@ For normal local one-account operation, use the corresponding account BAT:
 
 The account BATs only select `-Account`; the shared PowerShell bootstrap loads `config/windows_runtime.json` and calls the same Windows launcher. The launcher performs preflight and applies the Worker-dispatch authorization policy (the BAT default is `WECHAT_DRAFTS_CONFIRM=YES`; `--ask-confirm` / `--confirm` requests an interactive PROMPT), then starts the common Autonomous Controller with the selected `--accounts` scope. The Controller uses the shared `run_controller()` orchestration and invokes `scripts/run_daily_draft.py:run_daily_pipeline(account_name=...)` for each selected account. The account-specific state, run IDs, checkpoints and delivery results are isolated; the core pipeline implementation is shared.
 
-The combined `Run_WeChat_Drafts.bat` passes the default account scope `all` through the same bootstrap and Controller, which processes both accounts in canonical order. It is not a third, separate publishing implementation.
+The combined `Run_WeChat_Drafts.bat` passes account scope `all` through the shared Controller and processes both accounts sequentially. For actual concurrent execution in isolated runtime instances, use `Run_WeChat_Drafts_Parallel.bat`; it is a separate opt-in launcher and does not change the single-account or combined BAT behavior.
 
-## 一键执行（手动）
+## 双账号并行运行（你要同时跑两个账号时使用）
 
-双击 **`Run_WeChat_Drafts.bat`**（或 `E:\Agent\WeChat\Run_WeChat_Drafts.bat`）。
+双击 **`Run_WeChat_Drafts_Parallel.bat`**。它会先准备两个独立实例，分别执行两个账号的预检；只有两个预检均通过后，才会显示一次统一的 `YES` 确认。确认后两个账号才会并发启动。
+
+- 两个实例分别保存自己的 Controller、Pipeline、Worker Job、checkpoint、日志和报告。
+- Edge Profile 保持在原位置，不复制、不清理；两个账号的 Profile 必须是不同且有效的目录。
+- 并行运行期间不要同时启动旧版单账号 BAT 或顺序双账号 BAT，以免绕过共享的跨账号去重与资源协调。
+- 并行入口默认创建/保存草稿，不会发布、定时发布、提交审核或群发。
+
+## 顺序双账号运行（兼容入口）
+
+双击 **`Run_WeChat_Drafts.bat`**。它沿用旧版共享 Controller，一次处理两个账号，但不是隔离并行模式。
+
+## 单账号一键执行（手动）
+
+双击 `Run_WeChat_Drafts_Guoke.bat` 或 `Run_WeChat_Drafts_Research.bat`，分别只运行指定账号。
 
 执行顺序：
 1. 运行预检并显示检查结果与执行计划（账号、Worker 角色、候选模型、费用/策略说明、权限边界）。
