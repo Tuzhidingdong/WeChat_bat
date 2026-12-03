@@ -1281,6 +1281,10 @@ class SourceRecoveryRequiredError(RuntimeError):
 
 def _is_numeric_validation_failure(val: Any) -> bool:
     """Return True when validation failed due to any numeric, percentage, scientific-notation, or unit mismatch."""
+    from scripts.translation_validator import NUMERIC_VALIDATION_ENABLED
+
+    if not NUMERIC_VALIDATION_ENABLED:
+        return False
     if val is None or _is_validation_valid(val):
         return False
     reason = _validation_reason_code(val)
@@ -1580,6 +1584,19 @@ def _attempt_chunk_pdf_vision_recovery(
     """Arbitrate numeric validation mismatch via a free text model (PDF vision disabled)
     and splice the arbitrated Chinese sentence directly into the translation.
     """
+    from scripts.translation_validator import NUMERIC_VALIDATION_ENABLED
+
+    if not NUMERIC_VALIDATION_ENABLED:
+        if isinstance(failure_out, dict):
+            failure_out.update({
+                "reason": "NUMERIC_VALIDATION_DISABLED",
+                "pdf_path": str(pdf_path) if pdf_path else None,
+                "pdf_sha256": None,
+                "page_numbers": [],
+                "attempts": [],
+            })
+        return None, None, None
+
     from scripts.pdf_vision_fallback import strip_vision_markers
     from scripts.text_numeric_arbitrator import arbitrate_numeric_mismatch_via_text_model
 

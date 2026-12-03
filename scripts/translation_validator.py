@@ -646,12 +646,18 @@ def _locate_mismatches(
     return classification, locations
 
 
+# Global switch: numeric/unit/percentage/scientific-notation validation is disabled by user policy.
+# Non-numeric integrity checks (empty output, Chinese output, patch residue, placeholders, DOI, untranslated prose) remain active.
+NUMERIC_VALIDATION_ENABLED = False
+
+
 def validate_translation_chunk_v2(
     source_text: str,
     translated_text: str,
     protection_manifest: Any = None,
     *,
     provenance_mode: bool | None = None,
+    check_numeric: bool | None = None,
 ) -> TranslationValidationResult:
     """V2 validation entry: verify/restore L1 placeholders first, then run unified validation."""
     text_to_validate = translated_text
@@ -667,7 +673,12 @@ def validate_translation_chunk_v2(
                 blocking_errors=list(check.errors),
             )
         text_to_validate = restored
-    return validate_translation_chunk(source_text, text_to_validate, provenance_mode=provenance_mode)
+    return validate_translation_chunk(
+        source_text,
+        text_to_validate,
+        provenance_mode=provenance_mode,
+        check_numeric=check_numeric,
+    )
 
 
 def validate_translation_chunk(
@@ -675,6 +686,7 @@ def validate_translation_chunk(
     translated_text: str,
     *,
     provenance_mode: bool | None = None,
+    check_numeric: bool | None = None,
 ) -> TranslationValidationResult:
     """Validate translation completeness, scientific numeric/unit/DOI preservation, and prose coverage."""
     if not translated_text or not translated_text.strip():
@@ -1048,26 +1060,16 @@ def validate_translation_chunk(
         source_text, translated_text, missing_numbers, extra_numbers
     )
 
+    eff_check_numeric = NUMERIC_VALIDATION_ENABLED if check_numeric is None else bool(check_numeric)
+
     blocking_errors: list[str] = []
     warnings: list[str] = []
     informational_diagnostics: list[str] = list(notes)
 
     if doi_mismatches:
         blocking_errors.append(f"DOI_MISMATCH: {doi_mismatches}")
-    if pct_mismatches:
-        blocking_errors.append(f"PERCENTAGE_MISMATCH: {pct_mismatches}")
-    if unit_mismatches:
-        blocking_errors.append(f"UNIT_MISMATCH: {unit_mismatches}")
-    if sci_mismatches and (sci_mismatches.get("missing") or sci_mismatches.get("extra")):
-        blocking_errors.append(f"SCIENTIFIC_NOTATION_MISMATCH: {sci_mismatches}")
     if untranslated_spans:
         blocking_errors.append(f"UNTRANSLATED_PROSE: {len(untranslated_spans)} spans")
-    if identifier_mismatches:
-        blocking_errors.append(f"IDENTIFIER_MISMATCH: {identifier_mismatches}")
-    if src_chem != tr_chem:
-        blocking_errors.append(
-            f"CHEMICAL_FORMULA_MISMATCH: missing={dict(src_chem - tr_chem)}, extra={dict(tr_chem - src_chem)}"
-        )
 
     sci_tokens = set(mismatch_classification.get("scientific_value", []))
     id_tokens = set(mismatch_classification.get("identifier_or_ref", []))
@@ -1080,21 +1082,51 @@ def validate_translation_chunk(
         if any(ch in tok for ch in (".", "%", "+", "-", "e", "E"))
     }
 
-    if sci_tokens or unclassified_tokens or strict_numeric_tokens:
-        blocking_errors.append(
-            f"NUMERIC_MISMATCH: sci={sorted(sci_tokens | strict_numeric_tokens)}, unclassified={sorted(unclassified_tokens)}"
-        )
-    elif prose_tokens or id_tokens:
-        # Pure non-scientific identifier/prose-numbering differences without scientific/unit/DOI errors
-        warnings.append(
-            f"NON_SCIENTIFIC_NUMERIC_DIFF: id_or_ref={sorted(id_tokens)}, prose={sorted(prose_tokens)}"
-        )
+    if eff_check_numeric:
+        if pct_mismatches:
+            blocking_errors.append(f"PERCENTAGE_MISMATCH: {pct_mismatches}")
+        if unit_mismatches:
+            blocking_errors.append(f"UNIT_MISMATCH: {unit_mismatches}")
+        if sci_mismatches and (sci_mismatches.get("missing") or sci_mismatches.get("extra")):
+            blocking_errors.append(f"SCIENTIFIC_NOTATION_MISMATCH: {sci_mismatches}")
+        if identifier_mismatches:
+            blocking_errors.append(f"IDENTIFIER_MISMATCH: {identifier_mismatches}")
+        if src_chem != tr_chem:
+            blocking_errors.append(
+                f"CHEMICAL_FORMULA_MISMATCH: missing={dict(src_chem - tr_chem)}, extra={dict(tr_chem - src_chem)}"
+            )
+        if sci_tokens or unclassified_tokens or strict_numeric_tokens:
+            blocking_errors.append(
+                f"NUMERIC_MISMATCH: sci={sorted(sci_tokens | strict_numeric_tokens)}, unclassified={sorted(unclassified_tokens)}"
+            )
+        elif prose_tokens or id_tokens:
+            # Pure non-scientific identifier/prose-numbering differences without scientific/unit/DOI errors
+            warnings.append(
+                f"NON_SCIENTIFIC_NUMERIC_DIFF: id_or_ref={sorted(id_tokens)}, prose={sorted(prose_tokens)}"
+            )
+    else:
+        if pct_mismatches:
+            warnings.append(f"IGNORED_PERCENTAGE_MISMATCH: {pct_mismatches}")
+        if unit_mismatches:
+            warnings.append(f"IGNORED_UNIT_MISMATCH: {unit_mismatches}")
+        if sci_mismatches and (sci_mismatches.get("missing") or sci_mismatches.get("extra")):
+            warnings.append(f"IGNORED_SCIENTIFIC_NOTATION_MISMATCH: {sci_mismatches}")
+        if identifier_mismatches:
+            warnings.append(f"IGNORED_IDENTIFIER_MISMATCH: {identifier_mismatches}")
+        if src_chem != tr_chem:
+            warnings.append(
+                f"IGNORED_CHEMICAL_FORMULA_MISMATCH: missing={dict(src_chem - tr_chem)}, extra={dict(tr_chem - src_chem)}"
+            )
+        if sci_tokens or unclassified_tokens or strict_numeric_tokens or prose_tokens or id_tokens:
+            warnings.append(
+                f"IGNORED_NUMERIC_DIFF: missing={missing_numbers}, extra={extra_numbers}"
+            )
 
     if not blocking_errors:
         return TranslationValidationResult(
             is_valid=True,
             reason_code="PASS",
-            summary="翻译数值、单位、DOI、图表编号及中文完整性校验全部通过。",
+            summary="翻译 DOI 及中文完整性校验全部通过（数字校验已按配置关闭）。" if not eff_check_numeric else "翻译数值、单位、DOI、图表编号及中文完整性校验全部通过。",
             missing_numbers=missing_numbers,
             extra_numbers=extra_numbers,
             notes=notes,

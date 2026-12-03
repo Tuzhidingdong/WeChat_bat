@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from scripts import text_numeric_arbitrator, worker_orchestrator
+from scripts import text_numeric_arbitrator, translation_validator, worker_orchestrator
 from scripts.literature_typesetter import (
     _match_uploaded_file_item,
     validate_uploaded_assets_isolation,
@@ -108,6 +108,7 @@ def test_worker_orchestrator_uses_text_arbitration_and_splices_sentence(
             "attempts": [{"model_id": "opencode/free-text-model", "status": "ARBITRATED_ACCEPTED"}],
         }
 
+    monkeypatch.setattr(translation_validator, "NUMERIC_VALIDATION_ENABLED", True)
     monkeypatch.setattr(
         text_numeric_arbitrator,
         "arbitrate_numeric_mismatch_via_text_model",
@@ -149,3 +150,46 @@ def test_cover_and_figure_upload_isolation_helpers():
     validate_uploaded_assets_isolation({1: "https://mmbiz.qpic.cn/f1"}, covers)
     with pytest.raises(AssertionError, match="ASSET_ISOLATION_VIOLATION"):
         validate_uploaded_assets_isolation({1: "https://mmbiz.qpic.cn/c4"}, covers)
+
+
+def test_numeric_validation_disabled_by_default_and_skips_arbitration(tmp_path: Path):
+    assert translation_validator.NUMERIC_VALIDATION_ENABLED is False
+
+    # Numeric, percentage, unit, scientific notation, and chemical formula diffs do NOT block
+    res = translation_validator.validate_translation_chunk(
+        "The yield reached 98.5% at 450 K with 1.2e-4 mol/L CO2.",
+        "产率在 45 K 下达到 98%，二氧化碳浓度为 1.2 mol/L。",
+    )
+    assert res.is_valid is True
+    assert res.reason_code == "PASS"
+    assert res.blocking_errors == []
+
+    # Non-numeric structural checks still block
+    res_empty = translation_validator.validate_translation_chunk("Hello world.", "   ")
+    assert res_empty.is_valid is False
+    assert res_empty.reason_code == "EMPTY_OUTPUT"
+
+    res_doi = translation_validator.validate_translation_chunk(
+        "See 10.1038/s41467-024-45990-w for details.",
+        "详情请见 10.1038/wrong-doi。",
+    )
+    assert res_doi.is_valid is False
+    assert res_doi.reason_code == "DOI_MISMATCH"
+
+    # Orchestrator numeric failure check & recovery/arbitration are completely bypassed
+    fake_num_fail = SimpleNamespace(is_valid=False, reason_code="NUMERIC_MISMATCH", blocking_errors=["NUMERIC_MISMATCH"])
+    assert worker_orchestrator._is_numeric_validation_failure(fake_num_fail) is False
+
+    failure_out: dict = {}
+    rec, zh, src = worker_orchestrator._attempt_chunk_pdf_vision_recovery(
+        project_root=tmp_path,
+        pdf_path=tmp_path / "nonexistent.pdf",
+        target_id="chunk_01",
+        source_text="At 450 K.",
+        input_sha="abc",
+        out_path=tmp_path / "out.md",
+        evidence_dir=tmp_path / "diag",
+        failure_out=failure_out,
+    )
+    assert rec is None and zh is None and src is None
+    assert failure_out["reason"] == "NUMERIC_VALIDATION_DISABLED"
