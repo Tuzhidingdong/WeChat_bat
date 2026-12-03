@@ -16,8 +16,7 @@ def count_chinese_chars(text: str) -> int:
     """Counts Chinese characters (CJK Unified Ideographs)."""
     return len(re.findall(r"[\u4e00-\u9fff]", text))
 
-_bridge_env = os.getenv("OPENCODE_BRIDGE_DIR", "").strip()
-OPENCODE_BRIDGE_DIR = Path(_bridge_env) if _bridge_env else Path.home() / ".opencode-go-bridge"
+OPENCODE_BRIDGE_DIR = Path(r"E:\AI_Confinguration\opencode-go-bridge")
 if OPENCODE_BRIDGE_DIR.exists():
     sys.path.insert(0, str(OPENCODE_BRIDGE_DIR))
 

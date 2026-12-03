@@ -119,14 +119,9 @@ ACCOUNT_SEARCH_QUERIES: Dict[str, List[str]] = {
 # UCAS WebVPN Configuration & Cookie Paths
 # ---------------------------------------------------------------------------
 WEBVPN_COOKIE_PATHS = [
-    *(
-        [Path(os.environ["WECHAT_WEBVPN_COOKIE_PATH"])]
-        if os.environ.get("WECHAT_WEBVPN_COOKIE_PATH")
-        else []
-    ),
-    Path("config/ucas_cookies.json"),
-    Path("data/cookies/ucas_cookies_cache.json"),
-    Path.home() / ".gemini" / "config" / "skills" / "chem-literature" / "cookies" / "account01.json",
+    Path(r"E:\Agent\AO_train\phase5\ucas_cookies_cache.json"),
+    Path(r"E:\Agent\AO_train\.agents\skills\chem-literature\cookies\account01.json"),
+    Path(r"C:\Users\Administrator\.gemini\config\skills\chem-literature\cookies\account01.json"),
 ]
 
 PROXY_BASES: Dict[str, str] = {

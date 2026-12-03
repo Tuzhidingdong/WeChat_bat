@@ -179,8 +179,7 @@ def build_multi_article_draft(account_name: str, articles: list[dict], update_ap
         page.goto(list_url, wait_until="domcontentloaded")
         page.wait_for_timeout(4000)
 
-        shot_dest = Path(f"data/screenshots/{account_name}_multi_draft_verified.png")
-        shot_dest.parent.mkdir(parents=True, exist_ok=True)
+        shot_dest = Path(f"C:/Users/Administrator/.gemini/antigravity/brain/f9c3db32-8c7f-4c6c-96af-c28d6ae391ed/{account_name}_multi_draft_verified.png")
         page.screenshot(path=str(shot_dest))
         print(f"[MultiDraft] Multi-article draft card screenshot saved: {shot_dest}")
 
