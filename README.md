@@ -12,9 +12,10 @@ A source-backed system for researching scientific literature and preparing verif
 
 ## Supported entrypoints
 
-- `Run_WeChat_Drafts_Guoke.bat`: Guoke account.
-- `Run_WeChat_Drafts_Research.bat`: Research account.
-- `Run_WeChat_Drafts_Parallel.bat`: explicit opt-in isolated parallel execution; read the parallel-runtime guide first.
+- `Run_WeChat_Drafts.bat`: legacy combined workflow; processes both accounts sequentially.
+- `Run_WeChat_Drafts_Guoke.bat`: Guoke account only.
+- `Run_WeChat_Drafts_Research.bat`: Research account only.
+- `Run_WeChat_Drafts_Parallel.bat`: isolated concurrent execution of both accounts; use this for a true dual-account parallel run and read the parallel-runtime guide first.
 - `scripts/run_autonomous.py`: controller and exact-run recovery implementation.
 
 ## Repository boundaries
