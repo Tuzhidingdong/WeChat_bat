@@ -373,7 +373,6 @@ class ParallelConfigIsolationTests(unittest.TestCase):
         self.assertNotEqual(g_id, r_id)
 
     def test_distinct_profile_paths_are_required(self) -> None:
-        self.research_profile.rmdir()
         self.research_profile = self.guoke_profile
         accounts = {
             "accounts": {
