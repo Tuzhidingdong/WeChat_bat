@@ -1,0 +1,90 @@
+{
+  "schema_version": "1.0",
+  "description": "Public WeChat album links by account and editorial pillar. No login token or AppSecret is stored here.",
+  "account_key_mapping": {
+    "guoke_lowcarbon": "国科低碳视界",
+    "research_subscription": "成核生长"
+  },
+  "accounts": {
+    "guoke_lowcarbon": {
+      "display_name": "国科低碳视界",
+      "biz_id": "MzY0MDI5NTA0OQ==",
+      "source_appmsgid": "100000266",
+      "profile_card_template": "data/profile-cards/guoke_lowcarbon.html",
+      "collections": {
+        "scientific_agents": {
+          "name": "科研智能体与 AI for Science",
+          "url": "https://mp.weixin.qq.com/mp/appmsgalbum?__biz=MzY0MDI5NTA0OQ==&action=getalbum&album_id=4776729754450182146#wechat_redirect"
+        },
+        "computational_chemistry": {
+          "name": "计算化学与原子尺度模拟",
+          "url": "https://mp.weixin.qq.com/mp/appmsgalbum?__biz=MzY0MDI5NTA0OQ==&action=getalbum&album_id=4776729493530918914#wechat_redirect"
+        },
+        "multiscale_simulation": {
+          "name": "多尺度模拟与材料计算",
+          "url": "https://mp.weixin.qq.com/mp/appmsgalbum?__biz=MzY0MDI5NTA0OQ==&action=getalbum&album_id=4776729227427495940#wechat_redirect"
+        },
+        "scientific_ml": {
+          "name": "科学机器学习与材料信息学",
+          "url": "https://mp.weixin.qq.com/mp/appmsgalbum?__biz=MzY0MDI5NTA0OQ==&action=getalbum&album_id=4776728955955363844#wechat_redirect"
+        },
+        "research_data": {
+          "name": "科研数据处理与证据链",
+          "url": "https://mp.weixin.qq.com/mp/appmsgalbum?__biz=MzY0MDI5NTA0OQ==&action=getalbum&album_id=4776728326692323336#wechat_redirect"
+        },
+        "literature_manuscript": {
+          "name": "文献研究与论文工作流",
+          "url": "https://mp.weixin.qq.com/mp/appmsgalbum?__biz=MzY0MDI5NTA0OQ==&action=getalbum&album_id=4776728083624017921#wechat_redirect"
+        },
+        "industrial_rd": {
+          "name": "产业研发与技术转化",
+          "url": "https://mp.weixin.qq.com/mp/appmsgalbum?__biz=MzY0MDI5NTA0OQ==&action=getalbum&album_id=4776727780023517189#wechat_redirect"
+        }
+      }
+    },
+    "research_subscription": {
+      "display_name": "成核生长",
+      "biz_id": "MzIyMjY1ODkwMA==",
+      "source_appmsgid": "100000285",
+      "profile_card_template": "data/profile-cards/research_subscription.html",
+      "collections": {
+        "scientific_agents": {
+          "name": "科研智能体与 AI for Science",
+          "url": "https://mp.weixin.qq.com/mp/appmsgalbum?__biz=MzIyMjY1ODkwMA==&action=getalbum&album_id=4776718770272681987#wechat_redirect"
+        },
+        "computational_chemistry": {
+          "name": "计算化学与原子尺度模拟",
+          "url": "https://mp.weixin.qq.com/mp/appmsgalbum?__biz=MzIyMjY1ODkwMA==&action=getalbum&album_id=4776718530358493186#wechat_redirect"
+        },
+        "multiscale_simulation": {
+          "name": "多尺度模拟与材料计算",
+          "url": "https://mp.weixin.qq.com/mp/appmsgalbum?__biz=MzIyMjY1ODkwMA==&action=getalbum&album_id=4776718231791157252#wechat_redirect"
+        },
+        "scientific_ml": {
+          "name": "科学机器学习与材料信息学",
+          "url": "https://mp.weixin.qq.com/mp/appmsgalbum?__biz=MzIyMjY1ODkwMA==&action=getalbum&album_id=4776717847458693120#wechat_redirect"
+        },
+        "research_data": {
+          "name": "科研数据处理与证据链",
+          "url": "https://mp.weixin.qq.com/mp/appmsgalbum?__biz=MzIyMjY1ODkwMA==&action=getalbum&album_id=4776717450895638534#wechat_redirect"
+        },
+        "literature_manuscript": {
+          "name": "文献研究与论文工作流",
+          "url": "https://mp.weixin.qq.com/mp/appmsgalbum?__biz=MzIyMjY1ODkwMA==&action=getalbum&album_id=4776717084934225921#wechat_redirect"
+        },
+        "industrial_rd": {
+          "name": "产业研发与技术转化",
+          "url": "https://mp.weixin.qq.com/mp/appmsgalbum?__biz=MzIyMjY1ODkwMA==&action=getalbum&album_id=4776716658943934465#wechat_redirect"
+        }
+      }
+    }
+  },
+  "usage": {
+    "metadata_fields": {
+      "account_key": "guoke_lowcarbon or research_subscription",
+      "pillar_id": "one of the seven collection keys"
+    },
+    "profile_card_extraction": "Run scripts/browser_control.py extract-profile-card with the matching account after local browser config selectors have been inspected.",
+    "secrets_policy": "Never store token query parameters, cookies, AppID, or AppSecret in this file."
+  }
+}

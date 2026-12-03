@@ -1,0 +1,26 @@
+[project]
+name = "wechat-bat"
+version = "0.1.0"
+description = "Windows BAT entry points and runtime for two-account WeChat Official Account draft automation"
+requires-python = ">=3.10"
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "Tuzhidingdong" }]
+dependencies = [
+  "pillow>=10.0",
+  "pymupdf>=1.24",
+  "requests>=2.31",
+]
+
+[project.optional-dependencies]
+browser = ["playwright>=1.45,<2"]
+test = ["pytest>=8,<9"]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py310"

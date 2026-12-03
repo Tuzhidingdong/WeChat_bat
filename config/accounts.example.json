@@ -1,0 +1,41 @@
+{
+  "default_account": "research_subscription",
+  "accounts": {
+    "research_subscription": {
+      "display_name": "成核生长",
+      "account_type": "unknown",
+      "entity_type": "individual_or_organization",
+      "certification": "unknown",
+      "publish_mode": "publish",
+      "app_id_env": "WECHAT_DEFAULT_APP_ID",
+      "app_secret_env": "WECHAT_DEFAULT_APP_SECRET",
+      "allow_api_draft": true,
+      "allow_api_publish": false,
+      "allow_api_mass_send": false,
+      "allow_scheduled_publish": false,
+      "allow_scheduled_mass_send": false,
+      "require_manual_approval": true,
+      "timezone": "Asia/Shanghai",
+      "author": "",
+      "profile_dir": "data/browser-profiles/research_subscription"
+    },
+    "guoke_lowcarbon": {
+      "display_name": "国科低碳视界",
+      "account_type": "unknown",
+      "entity_type": "individual_or_organization",
+      "certification": "unknown",
+      "publish_mode": "publish",
+      "app_id_env": "WECHAT_GUOKE_APP_ID",
+      "app_secret_env": "WECHAT_GUOKE_APP_SECRET",
+      "allow_api_draft": true,
+      "allow_api_publish": false,
+      "allow_api_mass_send": false,
+      "allow_scheduled_publish": false,
+      "allow_scheduled_mass_send": false,
+      "require_manual_approval": true,
+      "timezone": "Asia/Shanghai",
+      "author": "",
+      "profile_dir": "data/browser-profiles/guoke_lowcarbon"
+    }
+  }
+}

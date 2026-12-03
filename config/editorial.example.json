@@ -1,0 +1,30 @@
+{
+  "edition_name": "Aequo 科研智能前沿",
+  "language": "zh-CN",
+  "lookback_hours": 48,
+  "max_candidates": 120,
+  "top_n": 10,
+  "min_score": 0.22,
+  "categories": ["ai", "research", "technology"],
+  "growth_strategy": {
+    "primary_goal": "qualified_website_traffic",
+    "website": "https://www.aequoai.com/",
+    "brand_name": "Aequo",
+    "audience": ["高校与科研机构研究人员", "材料、化学、能源与环境领域研发人员", "需要计算化学、多尺度模拟或机器学习解决方案的研发团队", "希望将 AI Agent 引入专业科研流程的团队"],
+    "content_pillars": [
+      {"id":"scientific_agents","name":"科研智能体与 AI for Science","weight":1.0,"keywords":["AI for Science","scientific agent","research agent","科研智能体","科研 Agent","agentic workflow","科研自动化"]},
+      {"id":"computational_chemistry","name":"计算化学与原子尺度模拟","weight":1.0,"keywords":["computational chemistry","DFT","ab initio","AIMD","molecular dynamics","CP2K","ORCA","第一性原理","计算化学","分子动力学"]},
+      {"id":"multiscale_simulation","name":"多尺度模拟与材料计算","weight":0.95,"keywords":["multiscale simulation","materials simulation","多尺度模拟","材料计算","材料模拟","跨尺度"]},
+      {"id":"scientific_ml","name":"科学机器学习与材料信息学","weight":1.0,"keywords":["machine learning interatomic potentials","MACE","DeepMD","graph neural network","GNN","materials informatics","科学机器学习","机器学习势","图神经网络","材料信息学"]},
+      {"id":"research_data","name":"科研数据处理与证据链","weight":0.9,"keywords":["scientific data analysis","spectroscopy","XRD","XANES","Raman","科研数据分析","实验数据","文献数据抽取","证据链"]},
+      {"id":"literature_manuscript","name":"文献研究与论文工作流","weight":0.85,"keywords":["literature review","research synthesis","scientific writing","manuscript","文献研究","论文写作","科研知识管理","学术工作流"]},
+      {"id":"industrial_rd","name":"产业研发与技术转化","weight":0.75,"keywords":["industrial R&D","technology transfer","battery","catalysis","energy materials","产业研发","技术转化","电池","催化","能源材料"]}
+    ],
+    "scoring_weights":{"freshness":0.16,"source_trust":0.20,"website_relevance":0.42,"audience_fit":0.14,"summary_depth":0.08},
+    "minimum_website_relevance":0.08,
+    "cta":{"enabled":true,"label":"了解 Aequo 如何将 AI 与计算方法用于科研问题","url":"https://www.aequoai.com/","utm_source":"wechat","utm_medium":"organic","utm_campaign":"aequo_science_insights"},
+    "editorial_rules":["优先报道能帮助目标读者理解科研问题、方法选择、计算验证或研发决策的内容","不因新闻热度高就选题，必须说明它与目标读者或 Aequo 能力的具体关联","禁止把每篇文章都写成 Aequo 广告，CTA 应自然、克制且与正文主题一致","不得暗示 Aequo 已实现某项服务、案例或性能，除非官网或用户提供的材料明确支持","没有可靠关联时宁可不选，不用泛 AI 新闻填充日更数量"]
+  },
+  "tone":"准确、克制、专业但易读；面向有技术背景的科研人员和研发决策者",
+  "article_policy":{"translate_and_explain":true,"do_not_translate_full_copyrighted_articles":true,"prefer_primary_sources":true,"require_source_links":true,"separate_facts_and_analysis":true,"no_fabricated_quotes_or_numbers":true}
+}
