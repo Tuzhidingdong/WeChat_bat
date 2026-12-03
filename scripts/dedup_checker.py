@@ -866,7 +866,14 @@ def check_duplicate(
     """
     records = records_override if records_override is not None else load_ledger().get("records", [])
 
-    cand_title = str(article.get("source_title") or article.get("title") or "").strip()
+    cand_titles = list(dict.fromkeys(
+        t for t in (
+            str(article.get("title") or "").strip(),
+            str(article.get("source_title") or "").strip(),
+        )
+        if t
+    ))
+    cand_title = cand_titles[0] if cand_titles else ""
     cand_body = str(article.get("raw_markdown") or article.get("html_body") or article.get("content") or "").strip()
     cand_doi = str(article.get("doi") or "").strip()
     cand_url = _normalize_url(str(article.get("source_url") or article.get("url") or ""))
@@ -886,6 +893,13 @@ def check_duplicate(
         if ignore_appmsgid and str(r.get("appmsgid")) == str(ignore_appmsgid):
             continue
 
+        r_titles = list(dict.fromkeys(
+            t for t in (
+                str(r.get("title") or "").strip(),
+                str(r.get("source_title") or "").strip(),
+            )
+            if t
+        ))
         r_title = str(r.get("source_title") or r.get("title") or "")
         r_doi = str(r.get("doi") or "").strip()
         r_url = _normalize_url(str(r.get("source_url") or r.get("url") or ""))
@@ -934,10 +948,21 @@ def check_duplicate(
                 )
 
         # 4. High Title Similarity (>= 0.60) — scoped to same account (or legacy unknown/both records)
-        t_sim = _title_similarity(cand_title, r_title) if (cand_title and r_title) else 0.0
+        # Check all distinct candidate/record titles (both written `title` and `source_title`) so
+        # Stage 6 writer-dedup proxies cannot mask a colliding Chinese draft title behind `source_title`.
+        t_sim = 0.0
+        matched_cand_title = cand_title
+        matched_rec_title = r_title
+        for ct in cand_titles:
+            for rt in r_titles:
+                s = _title_similarity(ct, rt)
+                if s > t_sim:
+                    t_sim = s
+                    matched_cand_title = ct
+                    matched_rec_title = rt
         if same_account and t_sim >= 0.60:
             return True, (
-                f"[标题高相似度变体拦截] 候选标题 '{cand_title}' 与历史记录 '{r_title}' ({r_date}, {r_acc}) "
+                f"[标题高相似度变体拦截] 候选标题 '{matched_cand_title}' 与历史记录 '{matched_rec_title}' ({r_date}, {r_acc}) "
                 f"相似度达 {t_sim:.2%} (阈值 >= 60%)！严禁以标题变体形式重复推送同质内容。"
             )
 

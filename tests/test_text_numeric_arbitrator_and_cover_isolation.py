@@ -214,3 +214,29 @@ def test_numeric_validation_disabled_by_default_and_skips_arbitration(tmp_path: 
     )
     assert rec is None and zh is None and src is None
     assert failure_out["reason"] == "NUMERIC_VALIDATION_DISABLED"
+
+
+def test_check_duplicate_checks_written_title_even_when_source_title_differs():
+    from scripts.dedup_checker import check_duplicate
+
+    history = [
+        {
+            "account": "guoke_lowcarbon",
+            "date": "2026-11-26",
+            "title": "当审稿人追问能否放大：一封高命中率Rebuttal的认知翻译术",
+            "source_title": "Unrelated taxonomy direction",
+        }
+    ]
+    proxy_from_stage6 = {
+        "slot": 3,
+        "title": "从毫克级酶催化到中试放大：一封高命中率Rebuttal的成长复盘",
+        "source_title": "Completely different English paper or topic title",
+        "raw_markdown": "# 从毫克级酶催化到中试放大：一封高命中率Rebuttal的成长复盘\n\n正文内容。",
+    }
+    is_dup, reason = check_duplicate(
+        proxy_from_stage6,
+        "guoke_lowcarbon",
+        records_override=history,
+    )
+    assert is_dup is True
+    assert "标题高相似度变体拦截" in reason
