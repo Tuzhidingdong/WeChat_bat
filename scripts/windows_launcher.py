@@ -13,6 +13,8 @@ from pathlib import Path
 from typing import Any
 
 ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 AUTONOMOUS = ROOT / "scripts" / "run_autonomous.py"
 LOG_ROOT = ROOT / "logs" / "launcher"
 PREFLIGHT_LAST = ROOT / "data" / "autonomous_runs" / "preflight_last.json"
@@ -603,6 +605,15 @@ def _discover_recoverable_controller(account_scope: str = "all") -> tuple[str, P
             continue
         if not isinstance(manifest, dict) or not _manifest_matches_scope(manifest, scope):
             continue
+        if os.environ.get("WECHAT_PARALLEL_RUNTIME") == "1":
+            from scripts.parallel_runtime import load_parallel_identity
+            identity = load_parallel_identity(ROOT)
+            if identity is None or (
+                manifest.get("account_key") != scope
+                or manifest.get("instance_id") != identity.instance_id
+                or manifest.get("runtime_root") != str(identity.instance_root)
+            ):
+                continue
         lock_path = run_dir / "controller.lock"
         if lock_path.is_file():
             try:
@@ -669,21 +680,19 @@ def _discover_recoverable_controller(account_scope: str = "all") -> tuple[str, P
     )
 
 
-def _resolve_explicit_research_controller(
+def _resolve_explicit_account_controller(
     run_id: str | None,
+    account_key: str,
     runs_root: Path | None = None,
 ) -> tuple[Path, dict[str, Any]]:
-    """Resolve one historical Research run by exact controller or pipeline ID.
-
-    Unlike daily auto-discovery, this lookup is date-agnostic and fail-closed:
-    a missing, duplicated, completed, or non-Research mapping is an error.
-    """
+    """Resolve an exact single-account run inside this runtime; never cross-account resume."""
     requested = str(run_id or "").strip()
+    if account_key not in VALID_ACCOUNTS:
+        raise ValueError(f"Unsupported resume account: {account_key}")
     if not requested:
         raise ValueError("--resume-run requires a non-empty run ID.")
     if requested in {".", ".."} or "/" in requested or "\\" in requested or Path(requested).name != requested:
         raise ValueError("--resume-run must be a run ID, not a path.")
-
     root = (runs_root or (ROOT / "data" / "autonomous_runs")).resolve()
     if not root.is_dir():
         raise RuntimeError(f"Controller run ID was not found under {root}: {requested}")
@@ -714,38 +723,48 @@ def _resolve_explicit_research_controller(
 
     run_dir, manifest, matching_accounts = matches[0]
     accounts = manifest.get("accounts")
-    accounts = accounts if isinstance(accounts, dict) else {}
-    research = accounts.get("research_subscription")
-    if not isinstance(research, dict):
+    accounts = accounts if isinstance(manifest.get("accounts"), dict) else {}
+    account_info = accounts.get(account_key)
+    if not isinstance(account_info, dict):
         raise RuntimeError(
-            f"Controller run {requested} does not contain research_subscription; refusing account mismatch."
+            f"Controller run {requested} does not contain {account_key}; refusing account mismatch."
         )
-    if matching_accounts and matching_accounts != ["research_subscription"]:
-        raise RuntimeError(
-            f"Run ID {requested} maps to account(s) {matching_accounts}, not exclusively research_subscription."
-        )
+    if matching_accounts and matching_accounts != [account_key]:
+        raise RuntimeError(f"Run ID {requested} maps to account(s) {matching_accounts}, not exclusively {account_key}.")
     if not matching_accounts and str(manifest.get("controller_run_id") or "") != requested:
-        raise RuntimeError(f"Run ID {requested} is not mapped to research_subscription.")
-    if set(accounts) != {"research_subscription"}:
+        raise RuntimeError(f"Run ID {requested} is not mapped to {account_key}.")
+    if set(accounts) != {account_key}:
         raise RuntimeError(
-            f"Controller run {requested} is not Research-only; manifest accounts={sorted(accounts)}."
+            f"Controller run {requested} is not single-account; manifest accounts={sorted(accounts)}."
         )
-    if manifest.get("controller_scope") != "research_subscription":
-        raise RuntimeError(
-            f"Controller run {requested} has account scope {manifest.get('controller_scope')!r}, "
-            "not research_subscription."
-        )
-    if manifest.get("target_accounts") != ["research_subscription"]:
-        raise RuntimeError(
-            f"Controller run {requested} target_accounts do not match research_subscription."
-        )
-    if str(manifest.get("status") or "").upper() == "COMPLETED" or str(research.get("status") or "").upper() == "COMPLETED":
+    if manifest.get("controller_scope") != account_key or manifest.get("target_accounts") != [account_key]:
+        raise RuntimeError(f"Controller run {requested} target account does not match {account_key}.")
+    if str(manifest.get("status") or "").upper() == "COMPLETED" or str(account_info.get("status") or "").upper() == "COMPLETED":
         raise RuntimeError(f"Controller run {requested} is already completed; refusing to replay it.")
-
-    pipeline_run_id = str(research.get("pipeline_run_id") or "").strip()
+    pipeline_run_id = str(account_info.get("pipeline_run_id") or "").strip()
     if not pipeline_run_id:
-        raise RuntimeError(f"Controller run {requested} has no Research pipeline_run_id.")
+        raise RuntimeError(f"Controller run {requested} has no {account_key} pipeline_run_id.")
+
+    if os.environ.get("WECHAT_PARALLEL_RUNTIME") == "1":
+        from scripts.parallel_runtime import load_parallel_identity
+        identity = load_parallel_identity(ROOT)
+        if identity is None or (
+            manifest.get("account_key") != account_key
+            or manifest.get("instance_id") != identity.instance_id
+            or manifest.get("runtime_root") != str(identity.instance_root)
+        ):
+            raise RuntimeError("Explicit resume run does not belong to this account instance.")
     return run_dir, manifest
+
+
+def _resolve_explicit_research_controller(
+    run_id: str | None,
+    runs_root: Path | None = None,
+) -> tuple[Path, dict[str, Any]]:
+    """Compatibility wrapper for existing Research-only callers."""
+    return _resolve_explicit_account_controller(
+        run_id, "research_subscription", runs_root=runs_root
+    )
 
 
 def main() -> int:
@@ -764,23 +783,24 @@ def main() -> int:
         help="Account scope to execute ('all', 'guoke_lowcarbon', or 'research_subscription').",
     )
     parser.add_argument("--skip-collections", action="store_true", help="Explicit: skip native collection assignment; collection selectors/assets not required.")
-    parser.add_argument("--resume-run", default=None, help="Explicit historical Research pipeline/controller run ID; never falls back to a fresh run.")
+    parser.add_argument("--resume-run", default=None, help="Explicit historical single-account pipeline/controller run ID; never falls back to a fresh run.")
     parser.add_argument("--print-preflight-summary", action="store_true", help="Print a readable Chinese summary of preflight_last.json and exit.")
     args = parser.parse_args()
 
     account_scope = _normalize_account_scope(getattr(args, "account", "all"))
     explicit_resume: tuple[Path, dict[str, Any]] | None = None
     if args.resume_run is not None:
-        if account_scope != "research_subscription":
-            print("[Launcher] --resume-run is restricted to research_subscription.", file=sys.stderr)
+        parallel_mode = os.environ.get("WECHAT_PARALLEL_RUNTIME") == "1"
+        if account_scope != "research_subscription" and not parallel_mode:
+            print("[Launcher] --resume-run is restricted to Research outside the isolated parallel runtime.", file=sys.stderr)
             return 2
         if args.mode != "manual":
             print("[Launcher] --resume-run requires manual mode so preflight and confirmation remain mandatory.", file=sys.stderr)
             return 2
         try:
-            explicit_resume = _resolve_explicit_research_controller(args.resume_run)
+            explicit_resume = _resolve_explicit_account_controller(args.resume_run, account_scope)
         except Exception as exc:
-            print(f"[Launcher] Explicit Research resume rejected: {type(exc).__name__}: {exc}", file=sys.stderr)
+            print(f"[Launcher] Explicit {account_scope} resume rejected: {type(exc).__name__}: {exc}", file=sys.stderr)
             return 2
 
     preflight_report_path = _preflight_report_path(account_scope)

@@ -57,7 +57,13 @@ class SupervisorTaskState:
     finished_at: str | None = None
     supervisor_start_token: str | None = None
     child_start_token: str | None = None
-    schema_version: int = 3
+    account_key: str | None = None
+    instance_id: str | None = None
+    coordinator_lease_id: str | None = None
+    controller_run_id: str | None = None
+    pipeline_run_id: str | None = None
+    runtime_root: str | None = None
+    schema_version: int = 5
 
 
 def _pid_alive(pid: int | None) -> bool:
@@ -217,6 +223,12 @@ def spawn_detached_supervisor(
     stdout_path: Path | None = None,
     stderr_path: Path | None = None,
     cwd: str | None = None,
+    account_key: str | None = None,
+    instance_id: str | None = None,
+    coordinator_lease_id: str | None = None,
+    controller_run_id: str | None = None,
+    pipeline_run_id: str | None = None,
+    runtime_root: str | None = None,
 ) -> int:
     """Launch an independent detached Supervisor process that owns the child CLI subprocess."""
     import sys
@@ -247,6 +259,18 @@ def spawn_detached_supervisor(
         cmd.extend(["--stderr-path", str(stderr_path)])
     if cwd is not None:
         cmd.extend(["--cwd", str(cwd)])
+    if account_key:
+        cmd.extend(["--account-key", str(account_key)])
+    if instance_id:
+        cmd.extend(["--instance-id", str(instance_id)])
+    if coordinator_lease_id:
+        cmd.extend(["--coordinator-lease-id", str(coordinator_lease_id)])
+    if controller_run_id:
+        cmd.extend(["--controller-run-id", str(controller_run_id)])
+    if pipeline_run_id:
+        cmd.extend(["--pipeline-run-id", str(pipeline_run_id)])
+    if runtime_root:
+        cmd.extend(["--runtime-root", str(runtime_root)])
     cmd.extend(["--", *child_cmd])
     proc = subprocess.Popen(
         cmd,
@@ -271,6 +295,12 @@ def _cli_main() -> None:
     parser.add_argument("--stdout-path", default="")
     parser.add_argument("--stderr-path", default="")
     parser.add_argument("--cwd", default="")
+    parser.add_argument("--account-key", default="")
+    parser.add_argument("--instance-id", default="")
+    parser.add_argument("--coordinator-lease-id", default="")
+    parser.add_argument("--controller-run-id", default="")
+    parser.add_argument("--pipeline-run-id", default="")
+    parser.add_argument("--runtime-root", default="")
     parser.add_argument("child_cmd", nargs=argparse.REMAINDER)
     args = parser.parse_args()
     child_cmd = [c for c in args.child_cmd if c != "--"]
@@ -303,6 +333,12 @@ def _cli_main() -> None:
         updated_at=datetime.now(timezone.utc).isoformat(),
         supervisor_start_token=_process_start_token(os.getpid()),
         child_start_token=_process_start_token(child.pid),
+        account_key=args.account_key or None,
+        instance_id=args.instance_id or None,
+        coordinator_lease_id=args.coordinator_lease_id or None,
+        controller_run_id=args.controller_run_id or None,
+        pipeline_run_id=args.pipeline_run_id or None,
+        runtime_root=args.runtime_root or None,
     )
     sup.save_state(st)
     rc = child.wait()

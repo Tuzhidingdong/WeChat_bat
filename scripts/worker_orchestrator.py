@@ -386,6 +386,7 @@ _GLOBAL_DISPATCH_THROTTLE_PATH = Path(__file__).resolve().parent.parent / "data"
 _MODEL_COOLDOWN_DISK_ENABLED = True
 _MODEL_COOLDOWN_DISK_LOADED = False
 _WORKER_DISPATCH_LOCK = threading.Lock()
+_PARALLEL_REQUEST_LOCAL = threading.local()
 _RETRY_AFTER_MS_RE = re.compile(r"retryAfterMs\s*=\s*(\d+)", re.IGNORECASE)
 
 
@@ -589,18 +590,25 @@ def _classify_worker_error(
 
 
 def _is_model_temporarily_unavailable(model_id: str) -> tuple[bool, float, str]:
-    """Check whether a model is currently marked temporarily unavailable."""
+    """Check local and cross-instance model/Provider cooldown state."""
+    local_result: tuple[bool, float, str] = (False, 0.0, "")
     with _WORKER_DISPATCH_LOCK:
         _load_persisted_model_cooldowns_locked()
         entry = _MODEL_UNAVAILABLE_UNTIL.get(model_id)
-        if not entry:
-            return False, 0.0, ""
-        until_mono, reason = entry
-        now = time.monotonic()
-        if until_mono <= now:
-            _MODEL_UNAVAILABLE_UNTIL.pop(model_id, None)
-            return False, 0.0, ""
-        return True, until_mono - now, reason
+        if entry:
+            until_mono, reason = entry
+            now = time.monotonic()
+            if until_mono <= now:
+                _MODEL_UNAVAILABLE_UNTIL.pop(model_id, None)
+            else:
+                local_result = (True, until_mono - now, reason)
+
+    if os.environ.get("WECHAT_PARALLEL_RUNTIME") == "1":
+        from scripts.parallel_runtime import shared_parallel_cooldown
+        shared_wait, shared_reason = shared_parallel_cooldown(model_id)
+        if shared_wait > local_result[1]:
+            return True, shared_wait, f"SHARED_COORDINATOR:{shared_reason}"
+    return local_result
 
 
 def _order_available_candidates(candidates: list[dict]) -> list[dict]:
@@ -642,6 +650,9 @@ def _note_worker_rate_limit(
         with _WORKER_DISPATCH_LOCK:
             _MODEL_UNAVAILABLE_UNTIL[model_id] = (now + block_s, "EMPTY_OUTPUT")
             _persist_model_cooldown_locked(model_id, block_s, "EMPTY_OUTPUT")
+        if os.environ.get("WECHAT_PARALLEL_RUNTIME") == "1":
+            from scripts.parallel_runtime import publish_parallel_cooldown
+            publish_parallel_cooldown(model_id, block_s, "EMPTY_OUTPUT")
         print(
             f"  [模型降级] 模型 {model_id} 返回空输出，进入 {block_s:.0f}s 模型级冷却；"
             "本轮跳过该模型并切换其他已授权候选。"
@@ -664,6 +675,9 @@ def _note_worker_rate_limit(
                 except ValueError:
                     cooldown = 30.0
                 _COOLDOWN_UNTIL_MONO = max(_COOLDOWN_UNTIL_MONO, now + max(0.0, cooldown))
+        if model_id and os.environ.get("WECHAT_PARALLEL_RUNTIME") == "1":
+            from scripts.parallel_runtime import publish_parallel_cooldown
+            publish_parallel_cooldown(model_id, block_s, text[:240])
         retry_ms = info.get("retry_after_ms") or 0
         print(
             f"  [模型降级] 模型 {model_id or 'unknown'} 返回超长限流等待 "
@@ -682,6 +696,9 @@ def _note_worker_rate_limit(
         _COOLDOWN_UNTIL_MONO = max(_COOLDOWN_UNTIL_MONO, now + cooldown)
         if model_id:
             _MODEL_UNAVAILABLE_UNTIL[model_id] = (now + cooldown, text[:240])
+    if model_id and os.environ.get("WECHAT_PARALLEL_RUNTIME") == "1":
+        from scripts.parallel_runtime import publish_parallel_cooldown
+        publish_parallel_cooldown(model_id, cooldown, text[:240])
     print(f"  [节流保护] 检测到上游限流信号 ({model_id or 'global'})，进入 {cooldown:.1f}s 冷却期后再继续调度...")
     return True
 
@@ -691,6 +708,16 @@ def _reconcile_worker_usage(model_id: str | None, usage: dict | None) -> int:
     actual = _usage_total_tokens(usage)
     if actual <= 0:
         return 0
+    event_id = getattr(_PARALLEL_REQUEST_LOCAL, "event_id", None)
+    if event_id and os.environ.get("WECHAT_PARALLEL_RUNTIME") == "1":
+        try:
+            from scripts.parallel_runtime import reconcile_parallel_request
+            reconcile_parallel_request(int(event_id), actual)
+        except Exception as exc:
+            # Keep the conservative estimated reservation if usage reconciliation fails.
+            print(f"  [Parallel coordinator] actual token reconciliation deferred: {type(exc).__name__}")
+        finally:
+            _PARALLEL_REQUEST_LOCAL.event_id = None
     with _WORKER_DISPATCH_LOCK:
         now = time.monotonic()
         while _DISPATCH_HISTORY and (now - _DISPATCH_HISTORY[0]["ts"]) >= 60.0:
@@ -989,6 +1016,17 @@ def _throttle_worker_dispatch(
                     "role": str(role or ""),
                     "reconciled": False,
                 })
+                if os.environ.get("WECHAT_PARALLEL_RUNTIME") == "1":
+                    _PARALLEL_REQUEST_LOCAL.event_id = None
+                    from scripts.parallel_runtime import reserve_parallel_request
+                    global_wait, event_id = reserve_parallel_request(
+                        model_id=model_key,
+                        role=str(role or ""),
+                        payload_chars=payload_size,
+                        estimated_tokens=req_tokens,
+                    )
+                    slept_total += global_wait
+                    _PARALLEL_REQUEST_LOCAL.event_id = event_id
                 return slept_total
 
             if wait_for >= 1.0:

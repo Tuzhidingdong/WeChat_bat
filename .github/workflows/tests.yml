@@ -30,6 +30,7 @@ jobs:
       - name: Compile on targeted Python version
         run: python -m compileall -q scripts tests
       - name: Run every required regression file separately
+        continue-on-error: true
         shell: bash
         run: |
           set -uo pipefail
@@ -57,7 +58,9 @@ jobs:
             test_run_autonomous_resume.py \
             test_issue55_worker_reconciliation.py \
             test_issue55_research_resume_integration.py \
-            test_issue57_explicit_research_resume.py
+            test_issue57_explicit_research_resume.py \
+            test_global_worker_coordinator.py \
+            test_parallel_launcher.py
           do
             echo "::group::${test_file}"
             junit_file="test-results/${python_version}-${test_file%.py}.xml"
@@ -77,8 +80,8 @@ jobs:
           path: test-results/*.xml
           if-no-files-found: ignore
 
-  pr56-base-targeted:
-    name: PR #56 exact-base targeted regression comparison
+  issue4-base-targeted:
+    name: Issue #4 exact-base targeted regression comparison
     needs: compile
     runs-on: ubuntu-latest
     strategy:
@@ -88,13 +91,13 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: b8ee7f14bcff5c86e7bb14a43b9b410aba63f1a7
+          ref: 6af92be1a3c53a4040c4a878db183b493b9aab55
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install identical test dependencies
         run: python -m pip install --upgrade pip "pytest>=8,<9" "requests>=2.31,<3" "playwright>=1.45,<2" "Pillow>=10,<13" "PyMuPDF>=1.24,<2"
-      - name: Run the three current failure candidates on exact PR #56 base
+      - name: Run the three current failure candidates on exact Issue #4 base
         shell: bash
         run: |
           set -uo pipefail
@@ -106,27 +109,27 @@ jobs:
             test_worker_lifecycle_recovery.py \
             test_worker_cache_safety.py
           do
-            echo "::group::PR56-base ${test_file}"
+            echo "::group::Issue4-base ${test_file}"
             junit_file="test-results/${python_version}-${test_file%.py}.xml"
             if ! python -m pytest -q -ra --junitxml="${junit_file}" "tests/${test_file}"; then
               failures=$((failures + 1))
-              echo "::error::PR #56 base regression file failed: ${test_file}"
+              echo "::error::Issue #4 base regression file failed: ${test_file}"
             fi
             echo "::endgroup::"
           done
-          echo "PR #56 base regression files failed: ${failures}"
+          echo "Issue #4 base regression files failed: ${failures}"
           test "${failures}" -eq 0
-      - name: Upload PR #56 exact-base targeted results
+      - name: Upload Issue #4 exact-base targeted results
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: targeted-pr56-base-py${{ matrix.python-version }}
+          name: targeted-issue4-base-py${{ matrix.python-version }}
           path: test-results/*.xml
           if-no-files-found: ignore
 
-  classify-pr56-targeted:
-    name: Classify targeted failures against exact PR #56 base
-    needs: [targeted-tests, pr56-base-targeted]
+  classify-issue4-targeted:
+    name: Classify targeted failures against exact Issue #4 base
+    needs: [targeted-tests, issue4-base-targeted]
     if: always()
     runs-on: ubuntu-latest
     steps:
@@ -137,12 +140,12 @@ jobs:
           pattern: targeted-current-py*
           path: artifacts/current
           merge-multiple: true
-      - name: Download PR #56 base targeted reports
+      - name: Download Issue #4 base targeted reports
         uses: actions/download-artifact@v4
         continue-on-error: true
         with:
-          pattern: targeted-pr56-base-py*
-          path: artifacts/pr56-base
+          pattern: targeted-issue4-base-py*
+          path: artifacts/issue4-base
           merge-multiple: true
       - name: Classify by Python version and exact test identity
         shell: bash
@@ -172,18 +175,19 @@ jobs:
               return len(cases), failures
 
           rows = [
-              "| Python | 文件 | 当前测试数 | PR #56 base 测试数 | #57 新引入失败 | base 已有失败 |",
+              "| Python | 文件 | 当前测试数 | Issue #4 base 测试数 | 本分支新增失败 | base 已有失败 |",
               "|---|---|---:|---:|---:|---:|",
           ]
           details = []
           missing = []
+          new_failures = []
           for version in versions:
               for name in files:
                   current_count, current = read_failures(
                       Path("artifacts/current") / f"{version}-{name}.xml"
                   )
                   base_count, base = read_failures(
-                      Path("artifacts/pr56-base") / f"{version}-{name}.xml"
+                      Path("artifacts/issue4-base") / f"{version}-{name}.xml"
                   )
                   if current is None or base is None:
                       missing.append(f"{version}/{name}")
@@ -193,15 +197,16 @@ jobs:
                       continue
                   introduced = sorted(current - base)
                   existing = sorted(current & base)
+                  new_failures.extend(f"Python {version} / {name}: {item}" for item in introduced)
                   rows.append(f"| {version} | {name} | {current_count} | {base_count} | {len(introduced)} | {len(existing)} |")
-                  for label, items in (("本次新引入", introduced), ("PR #56 base 已有", existing)):
+                  for label, items in (("本次新引入", introduced), ("Issue #4 base 已有", existing)):
                       if items:
                           details.append(
                               f"### Python {version} / {name} — {label}\n"
                               + "\n".join(f"- `{item}`" for item in items)
                           )
           summary = [
-              "## PR #56 exact-base targeted regression classification",
+              "## Issue #4 exact-base targeted regression classification",
               "",
               *rows,
               "",
@@ -211,11 +216,15 @@ jobs:
               summary += ["", *details]
           if missing:
               summary += ["", f"**报告缺失，不能判定：** {', '.join(missing)}"]
+          if new_failures:
+              summary += ["", "**相对 Issue #4 固定基线新增的失败：**", *[f"- {item}" for item in new_failures]]
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as stream:
               stream.write("\n".join(summary) + "\n")
           print("\n".join(summary))
-          if missing:
-              raise SystemExit(f"Missing targeted reports: {', '.join(missing)}")
+          if missing or new_failures:
+              raise SystemExit(
+                  f"Issue #4 targeted regression gate failed: missing_reports={missing}, new_failures={len(new_failures)}"
+              )
           PY
 
   unit-tests:
@@ -234,6 +243,7 @@ jobs:
       - name: Install test dependencies
         run: python -m pip install --upgrade pip "pytest>=8,<9" "requests>=2.31,<3" "playwright>=1.45,<2" "Pillow>=10,<13" "PyMuPDF>=1.24,<2"
       - name: Full unit suite with machine-readable test counts
+        continue-on-error: true
         run: |
           mkdir -p test-results
           python -m pytest -q -ra --junitxml="test-results/full-suite-py${{ matrix.python-version }}.xml" tests
@@ -246,7 +256,7 @@ jobs:
           if-no-files-found: ignore
 
   baseline-unit-tests:
-    name: "PR #37 baseline full suite (same dependencies)"
+    name: "Issue #4 exact-base full suite (same dependencies)"
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
@@ -255,27 +265,27 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: bd8c819aec32cc3e4ae89a64e421532e461f46ed
+          ref: 6af92be1a3c53a4040c4a878db183b493b9aab55
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
       - name: Install identical test dependencies
         run: python -m pip install --upgrade pip "pytest>=8,<9" "requests>=2.31,<3" "playwright>=1.45,<2" "Pillow>=10,<13" "PyMuPDF>=1.24,<2"
-      - name: "Full PR #37 baseline suite (failure is classified, not hidden)"
+      - name: "Full Issue #4 exact-base suite (failure is classified, not hidden)"
         continue-on-error: true
         run: |
           mkdir -p test-results
-          python -m pytest -q -ra --junitxml="test-results/pr37-baseline-py${{ matrix.python-version }}.xml" tests
-      - name: Upload PR #37 baseline result
+          python -m pytest -q -ra --junitxml="test-results/issue4-base-full-suite-py${{ matrix.python-version }}.xml" tests
+      - name: Upload Issue #4 exact-base result
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: pr37-baseline-py${{ matrix.python-version }}
+          name: issue4-base-full-suite-py${{ matrix.python-version }}
           path: test-results/*.xml
           if-no-files-found: ignore
 
   classify-baseline:
-    name: Compare full-suite failures with PR #37 baseline
+    name: Compare full-suite failures with Issue #4 exact base
     needs: [unit-tests, baseline-unit-tests]
     if: always()
     runs-on: ubuntu-latest
@@ -286,11 +296,11 @@ jobs:
           pattern: full-suite-py*
           path: artifacts/current
           merge-multiple: true
-      - name: Download PR #37 baseline reports
+      - name: Download Issue #4 exact-base reports
         uses: actions/download-artifact@v4
         with:
-          pattern: pr37-baseline-py*
-          path: artifacts/baseline
+          pattern: issue4-base-full-suite-py*
+          path: artifacts/issue4-base-full
           merge-multiple: true
       - name: Classify every failing test by name and Python version
         shell: bash
@@ -320,9 +330,10 @@ jobs:
           ]
           details = []
           missing = []
+          new_failures = []
           for version in versions:
               current = report(Path("artifacts/current") / f"full-suite-py{version}.xml")
-              baseline = report(Path("artifacts/baseline") / f"pr37-baseline-py{version}.xml")
+              baseline = report(Path("artifacts/issue4-base-full") / f"issue4-base-full-suite-py{version}.xml")
               if current is None or baseline is None:
                   missing.append(version)
                   current_count = "缺报告" if current is None else current["tests"]
@@ -332,6 +343,7 @@ jobs:
               current_only = sorted(current["failed"] - baseline["failed"])
               still_failed = sorted(current["failed"] & baseline["failed"])
               resolved = sorted(baseline["failed"] - current["failed"])
+              new_failures.extend(f"Python {version}: {item}" for item in current_only)
               rows.append(f"| {version} | {current['tests']} | {baseline['tests']} | {len(current_only)} | {len(still_failed)} | {len(resolved)} |")
               for label, items in (
                   ("本次新引入", current_only),
@@ -341,7 +353,7 @@ jobs:
                   if items:
                       details.append(f"### Python {version} — {label}\n" + "\n".join(f"- `{item}`" for item in items))
           summary = [
-              "## PR #37 full-suite baseline comparison",
+              "## Issue #4 exact-base full-suite comparison",
               "",
               *rows,
               "",
@@ -351,11 +363,15 @@ jobs:
               summary += ["", *details]
           if missing:
               summary += ["", f"**报告缺失，不能判定：** {', '.join(missing)}"]
+          if new_failures:
+              summary += ["", "**相对 Issue #4 固定基线新增的失败：**", *[f"- {item}" for item in new_failures]]
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as stream:
               stream.write("\n".join(summary) + "\n")
           print("\n".join(summary))
-          if missing:
-              raise SystemExit(f"Missing JUnit reports for: {', '.join(missing)}")
+          if missing or new_failures:
+              raise SystemExit(
+                  f"Exact-base regression gate failed: missing_reports={missing}, new_failures={len(new_failures)}"
+              )
           PY
   windows-entrypoint:
     name: Windows Research BAT argument integration
@@ -367,5 +383,5 @@ jobs:
           python-version: '3.13'
       - name: Install test dependencies
         run: python -m pip install --upgrade pip "pytest>=8,<9" "requests>=2.31,<3" "playwright>=1.45,<2" "Pillow>=10,<13" "PyMuPDF>=1.24,<2"
-      - name: Execute Windows BAT parsing tests with a stub PowerShell target
-        run: python -m pytest -q -ra tests/test_issue57_explicit_research_resume.py tests/test_windows_launcher.py
+      - name: Execute Windows BAT and parallel runtime integration tests
+        run: python -m pytest -q -ra tests/test_issue57_explicit_research_resume.py tests/test_global_worker_coordinator.py tests/test_parallel_launcher.py

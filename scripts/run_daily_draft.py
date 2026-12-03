@@ -964,7 +964,11 @@ def _prepare_slot_literature_if_needed(
     root_path = Path(project_root).resolve()
     harvester = LiteratureHarvester(
         cache_dir=str(root_path / "data" / "literature_cache"),
-        ledger_path=str(root_path / "data" / "editorial" / "history_ledger.json"),
+        ledger_path=str(
+            Path(os.environ["WECHAT_SHARED_EDITORIAL_DIR"]).expanduser().resolve() / "history_ledger.json"
+            if os.environ.get("WECHAT_SHARED_EDITORIAL_DIR")
+            else root_path / "data" / "editorial" / "history_ledger.json"
+        ),
     )
     paper_meta = harvester.harvest_by_doi(new_doi)
     doi_slug = LiteratureHarvester.safe_doi_slug(new_doi)

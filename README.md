@@ -7,6 +7,7 @@ A source-backed research and editorial system for preparing and verifying WeChat
 - **Agent navigation and context-efficient file selection:** [docs/REPO_MAP.md](docs/REPO_MAP.md)
 - **System architecture:** [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)
 - **Windows entrypoints and recovery:** [docs/WINDOWS_ONE_CLICK_CDP.md](docs/WINDOWS_ONE_CLICK_CDP.md)
+- **Explicit isolated dual-account runtime:** [docs/PARALLEL_RUNTIME.md](docs/PARALLEL_RUNTIME.md)
 - **Run state, checkpoints, and recovery rules:** [docs/PIPELINE_RECOVERY.md](docs/PIPELINE_RECOVERY.md)
 - **Research and full-text translation:** [docs/RESEARCH_ENGINE.md](docs/RESEARCH_ENGINE.md)
 - **Model catalogue and Worker governance:** [docs/MODEL_GOVERNANCE.md](docs/MODEL_GOVERNANCE.md)
@@ -18,7 +19,7 @@ A source-backed research and editorial system for preparing and verifying WeChat
 
 The supported automated workflow prepares drafts and verifies saved draft state. Public publication, scheduled publication, and fan mass-send are outside the automated workflow. A saved draft is not evidence of publication or public collection membership.
 
-For Windows operation, use the account-specific BAT entrypoint only after reading its current instructions. For recovery, identify the exact run/controller ID first; never resume by date or "latest", and never create a replacement run to hide an ambiguous outcome.
+For Windows operation, use the account-specific BAT entrypoint only after reading its current instructions. Run_WeChat_Drafts_Parallel.bat is explicit opt-in and uses isolated per-account runtime instances plus a shared resource coordinator; it does not change the default single-account BAT behavior. Read docs/PARALLEL_RUNTIME.md before using it. For recovery, identify the exact run/controller ID first; never resume by date or "latest", and never create a replacement run to hide an ambiguous outcome.
 
 ## Repository layout
 

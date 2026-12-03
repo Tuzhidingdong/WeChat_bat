@@ -18,12 +18,17 @@ This file is the navigation layer for agents. It describes where to look; it is 
 
 The root SKILL.md is a compatibility pointer. The canonical Skill entry is under .agents/skills/wechat-control/.
 
+## Explicit isolated dual-account runtime
+
+The opt-in Run_WeChat_Drafts_Parallel.bat entrypoint prepares two external account-filtered runtime roots, keeps each Edge Profile outside the copied instances, and coordinates account/Worker leases, global RPM/TPM, Model/Provider cooldowns and budgets through SQLite WAL. The cross-account editorial history and account-sectioned weekly topic plan are shared inputs; Controller/Pipeline/Worker state, model-success preference and topic-learning state remain per-instance. It supports default `all` parallel execution and an explicit single-account selector. Read docs/PARALLEL_RUNTIME.md before changing or operating this path; do not use it for ordinary single-account runs.
+
 ## Read by task — not by repository
 
 | Task | Minimum first reads | Then inspect |
 |---|---|---|
 | Understand the system | docs/ARCHITECTURE.md | Only the entrypoint/module involved |
 | Start or resume an autonomous run | docs/PIPELINE_RECOVERY.md, docs/WINDOWS_ONE_CLICK_CDP.md when Windows is involved | scripts/run_autonomous.py, scripts/windows_launcher.py, or the exact owning module |
+| Run isolated Guoke/Research instances concurrently | docs/PARALLEL_RUNTIME.md | Run_WeChat_Drafts_Parallel.bat, scripts/parallel_launcher.py, scripts/global_worker_coordinator.py, scripts/parallel_runtime.py |
 | Worker dispatch, process/session state, recovery | docs/PIPELINE_RECOVERY.md, docs/MODEL_GOVERNANCE.md | scripts/worker_orchestrator.py, scripts/opencode_cli_runner.py; inspect only named functions |
 | Model discovery, role routing, cost/paid-call controls | docs/MODEL_GOVERNANCE.md | Search root scripts/ for the specific route/API symbol |
 | Literature acquisition, PDF extraction, translation | docs/RESEARCH_ENGINE.md | scripts/prepare_full_articles.py, scripts/literature_harvester.py, scripts/literature_pdf_extractor.py, and the relevant tests |

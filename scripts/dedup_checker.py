@@ -27,8 +27,10 @@ from datetime import datetime
 from typing import Optional
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
-LEDGER_PATH = Path("data/editorial/history_ledger.json")
-RESERVATIONS_PATH = Path("data/editorial/candidate_reservations.json")
+_SHARED_EDITORIAL_DIR = os.environ.get("WECHAT_SHARED_EDITORIAL_DIR", "").strip()
+_LEDGER_DEFAULT = Path(_SHARED_EDITORIAL_DIR) if _SHARED_EDITORIAL_DIR else Path("data/editorial")
+LEDGER_PATH = _LEDGER_DEFAULT / "history_ledger.json"
+RESERVATIONS_PATH = _LEDGER_DEFAULT / "candidate_reservations.json"
 DEFAULT_RESERVATION_TTL_SECONDS = 1800
 _LEDGER_THREAD_LOCK = threading.RLock()
 _LEDGER_LOCK_STATE = threading.local()
@@ -204,7 +206,14 @@ def _ledger_lock(timeout_seconds: float = 30.0):
             try:
                 fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
                 try:
-                    payload = json.dumps({"pid": os.getpid(), "ts": time.time()}).encode("utf-8")
+                    from scripts.global_worker_coordinator import process_start_token
+                    token = process_start_token(os.getpid())
+                    if not token:
+                        raise RuntimeError("Cannot establish process identity for shared editorial lock.")
+                    payload = json.dumps({
+                        "pid": os.getpid(), "hostname": socket.gethostname(),
+                        "process_start_token": token, "ts": time.time(),
+                    }).encode("utf-8")
                     os.write(fd, payload)
                 finally:
                     os.close(fd)
@@ -214,22 +223,18 @@ def _ledger_lock(timeout_seconds: float = 30.0):
                 try:
                     raw = lock_path.read_text(encoding="utf-8")
                     meta = json.loads(raw) if raw.strip() else {}
+                    from scripts.global_worker_coordinator import _process_state
                     owner_pid = int(meta.get("pid") or 0)
-                    if owner_pid and not _pid_is_alive(owner_pid):
-                        lock_path.unlink(missing_ok=True)
-                        reclaimed = True
-                    elif (time.time() - lock_path.stat().st_mtime) > 300.0:
+                    owner_host = str(meta.get("hostname") or "")
+                    owner_token = str(meta.get("process_start_token") or "")
+                    if _process_state(owner_host, owner_pid, owner_token) == "dead":
                         lock_path.unlink(missing_ok=True)
                         reclaimed = True
                 except OSError:
                     reclaimed = False
                 except Exception:
-                    try:
-                        if (time.time() - lock_path.stat().st_mtime) > 300.0:
-                            lock_path.unlink(missing_ok=True)
-                            reclaimed = True
-                    except OSError:
-                        pass
+                    # Unknown or unreadable owner identity remains locked; never reclaim by age.
+                    reclaimed = False
                 if reclaimed:
                     continue
                 if time.monotonic() >= deadline:
@@ -292,7 +297,14 @@ def _reservations_lock(timeout_seconds: float = 30.0):
             try:
                 fd = os.open(str(lock_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
                 try:
-                    payload = json.dumps({"pid": os.getpid(), "ts": time.time()}).encode("utf-8")
+                    from scripts.global_worker_coordinator import process_start_token
+                    token = process_start_token(os.getpid())
+                    if not token:
+                        raise RuntimeError("Cannot establish process identity for shared editorial lock.")
+                    payload = json.dumps({
+                        "pid": os.getpid(), "hostname": socket.gethostname(),
+                        "process_start_token": token, "ts": time.time(),
+                    }).encode("utf-8")
                     os.write(fd, payload)
                 finally:
                     os.close(fd)
@@ -302,22 +314,18 @@ def _reservations_lock(timeout_seconds: float = 30.0):
                 try:
                     raw = lock_path.read_text(encoding="utf-8")
                     meta = json.loads(raw) if raw.strip() else {}
+                    from scripts.global_worker_coordinator import _process_state
                     owner_pid = int(meta.get("pid") or 0)
-                    if owner_pid and not _pid_is_alive(owner_pid):
-                        lock_path.unlink(missing_ok=True)
-                        reclaimed = True
-                    elif (time.time() - lock_path.stat().st_mtime) > 120.0:
+                    owner_host = str(meta.get("hostname") or "")
+                    owner_token = str(meta.get("process_start_token") or "")
+                    if _process_state(owner_host, owner_pid, owner_token) == "dead":
                         lock_path.unlink(missing_ok=True)
                         reclaimed = True
                 except OSError:
                     reclaimed = False
                 except Exception:
-                    try:
-                        if (time.time() - lock_path.stat().st_mtime) > 120.0:
-                            lock_path.unlink(missing_ok=True)
-                            reclaimed = True
-                    except OSError:
-                        pass
+                    # Unknown or unreadable owner identity remains locked; never reclaim by age.
+                    reclaimed = False
                 if reclaimed:
                     continue
                 if time.monotonic() >= deadline:
