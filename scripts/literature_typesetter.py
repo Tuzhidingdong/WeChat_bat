@@ -131,6 +131,52 @@ def make_sub_cover(
     im.save(str(out_path), "PNG")
     return out_path
 
+def _match_uploaded_file_item(
+    latest_items: List[Dict[str, Any]],
+    expected_name: str,
+    seen_file_ids: set[str],
+) -> Dict[str, Any] | None:
+    """Strictly match a newly uploaded WeChat media item by exact filename and unseen file_id."""
+    for it in latest_items or []:
+        fid = str(it.get("file_id") or "").strip()
+        name = str(it.get("name") or "").strip()
+        cdn_url = str(it.get("cdn_url") or "").strip()
+        if not fid or not cdn_url:
+            continue
+        if fid in seen_file_ids:
+            continue
+        if name == expected_name:
+            return it
+    return None
+
+
+def validate_uploaded_assets_isolation(
+    fig_cdn_map: Dict[int, str],
+    covers_resolved: Dict[str, Dict[str, Any]],
+) -> None:
+    """Enforce strict isolation between cover CDN URLs and in-article figure CDN URLs."""
+    cover_url_to_slot: Dict[str, str] = {}
+    for slot_key, info in (covers_resolved or {}).items():
+        c_url = str((info or {}).get("cdn_url") or "").strip()
+        if c_url:
+            cover_url_to_slot[c_url] = slot_key
+
+    seen_fig_urls: Dict[str, int] = {}
+    for fid_num, fig_url in sorted((fig_cdn_map or {}).items()):
+        url = str(fig_url or "").strip()
+        if not url:
+            raise AssertionError(f"[ASSET_ISOLATION_VIOLATION] Figure {fid_num} has an empty CDN URL!")
+        if url in cover_url_to_slot:
+            raise AssertionError(
+                f"[ASSET_ISOLATION_VIOLATION] Figure {fid_num} CDN URL collides with cover '{cover_url_to_slot[url]}' ({url})!"
+            )
+        if url in seen_fig_urls:
+            raise AssertionError(
+                f"[ASSET_ISOLATION_VIOLATION] Figure {fid_num} shares duplicate CDN URL with Figure {seen_fig_urls[url]} ({url})!"
+            )
+        seen_fig_urls[url] = fid_num
+
+
 def stage_and_upload_account_assets(
     account_name: str,
     doi_slug: str,
@@ -255,6 +301,11 @@ def stage_and_upload_account_assets(
                     return await resp.json();
                 }""", token)
                 items = res.get("page_info", {}).get("file_item", [])
+                seen_file_ids: set[str] = {
+                    str(it.get("file_id")).strip()
+                    for it in items
+                    if str(it.get("file_id") or "").strip()
+                }
 
                 for fp in all_to_upload:
                     abs_p = fp.resolve()
@@ -263,30 +314,43 @@ def stage_and_upload_account_assets(
                         fid = matched[0]["file_id"]
                         cdn_url = matched[0]["cdn_url"]
                         uploaded_by_name[abs_p.name] = {"file_id": fid, "cdn_url": cdn_url, "cover_name": abs_p.name}
+                        seen_file_ids.add(str(fid).strip())
                         print(f"  [Cached] {abs_p.name} (fid={fid})")
                     else:
                         print(f"  [Uploading] {abs_p.name} ({abs_p.stat().st_size:,} bytes)...")
                         page.locator('input[type="file"]').first.set_input_files(str(abs_p))
-                        page.wait_for_timeout(4500)
-                        res_up = None
-                        for _ in range(3):
+                        page.wait_for_timeout(2000)
+                        matched_item = None
+                        last_seen_names: List[str] = []
+                        for poll_idx in range(20):
+                            res_up = None
                             try:
                                 res_up = page.evaluate("""async (t) => {
-                                    const resp = await fetch('/cgi-bin/filepage?token=' + t + '&lang=zh_CN&f=json&ajax=1&type=2&begin=0&count=5');
+                                    const resp = await fetch('/cgi-bin/filepage?token=' + t + '&lang=zh_CN&f=json&ajax=1&type=2&begin=0&count=20');
                                     return await resp.json();
                                 }""", token)
-                                break
                             except Exception:
-                                page.wait_for_timeout(2000)
+                                page.wait_for_timeout(1500)
                                 page.goto(filepage_url, wait_until="domcontentloaded", timeout=45000)
-                                page.wait_for_timeout(2000)
-                        latest = (res_up or {}).get("page_info", {}).get("file_item", [])
-                        if not latest or not latest[0].get("cdn_url"):
-                            raise RuntimeError(f"Failed to upload {abs_p.name}")
-                        fid = latest[0]["file_id"]
-                        cdn_url = latest[0]["cdn_url"]
+                                page.wait_for_timeout(1500)
+                                continue
+                            latest = (res_up or {}).get("page_info", {}).get("file_item", [])
+                            last_seen_names = [str(it.get("name") or "") for it in latest[:5]]
+                            matched_item = _match_uploaded_file_item(latest, abs_p.name, seen_file_ids)
+                            if matched_item:
+                                break
+                            if poll_idx < 19:
+                                page.wait_for_timeout(1500)
+                        if not matched_item:
+                            raise RuntimeError(
+                                f"Timed out waiting for uploaded asset '{abs_p.name}' to appear in WeChat media library "
+                                f"(latest media names: {last_seen_names})"
+                            )
+                        fid = matched_item["file_id"]
+                        cdn_url = matched_item["cdn_url"]
                         uploaded_by_name[abs_p.name] = {"file_id": fid, "cdn_url": cdn_url, "cover_name": abs_p.name}
-                        items.insert(0, latest[0])
+                        seen_file_ids.add(str(fid).strip())
+                        items.insert(0, matched_item)
                         print(f"  [Uploaded] {abs_p.name} -> fid={fid}")
                         page.wait_for_timeout(800)
             finally:
@@ -299,6 +363,8 @@ def stage_and_upload_account_assets(
     covers_resolved: Dict[str, Dict[str, Any]] = {}
     for key, c_path in cover_files.items():
         covers_resolved[key] = uploaded_by_name[c_path.resolve().name]
+
+    validate_uploaded_assets_isolation(fig_cdn_map, covers_resolved)
 
     return {
         "figures_cdn": fig_cdn_map,

@@ -204,6 +204,11 @@ def build_multi_article_draft(
 
     # Validate and prepare every article before opening the persistent Edge profile.
     # This prevents a local cover/content/dedup error from leaving the profile locked.
+    all_bundle_cover_urls = {
+        str(a.get("cdn_url") or "").strip()
+        for a in articles
+        if str(a.get("cdn_url") or "").strip()
+    }
     prepared_articles = []
     for idx, art in enumerate(articles):
         explicit_fid = art.get("file_id")
@@ -262,6 +267,11 @@ def build_multi_article_draft(
             cover_cdn_url=cdn,
             article_html=content_html,
         )
+        for body_img_url in re.findall(r'<img[^>]+src=["\'](https?://[^"\']+)["\']', content_html):
+            if body_img_url.strip() in all_bundle_cover_urls:
+                raise AssertionError(
+                    f"[COVER_FIGURE_COLLISION] Slot {idx+1} '{art_title}' embeds a bundle cover CDN URL inside article body ({body_img_url})!"
+                )
         is_dup, dup_reason = check_duplicate(art, account_name)
         if is_dup:
             raise AssertionError(f"[DUPLICATE / HISTORICAL DATA REUSE VIOLATION] Slot {idx+1} rejected:\n{dup_reason}")

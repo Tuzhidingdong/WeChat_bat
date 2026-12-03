@@ -1560,6 +1560,9 @@ def _build_mismatch_recovery_scope(
     }
 
 
+_ACCEPTED_RECOVERY_MODES = frozenset({"PDF_VISION_FALLBACK", "TEXT_NUMERIC_ARBITRATION"})
+
+
 def _attempt_chunk_pdf_vision_recovery(
     *,
     project_root: Path,
@@ -1574,174 +1577,120 @@ def _attempt_chunk_pdf_vision_recovery(
     failure_out: dict[str, Any] | None = None,
     candidate_translation: str | None = None,
 ) -> tuple[dict[str, Any] | None, str | None, str | None]:
-    """Run PDF vision recovery and replace only the mismatched translated sentence when it can be aligned safely."""
-    from scripts.pdf_vision_fallback import recover_subchunk_via_pdf_vision, strip_vision_markers
+    """Arbitrate numeric validation mismatch via a free text model (PDF vision disabled)
+    and splice the arbitrated Chinese sentence directly into the translation.
+    """
+    from scripts.pdf_vision_fallback import strip_vision_markers
+    from scripts.text_numeric_arbitrator import arbitrate_numeric_mismatch_via_text_model
 
     evidence_dir.mkdir(parents=True, exist_ok=True)
-    if not pdf_path.is_file():
-        if isinstance(failure_out, dict):
-            failure_out.update({
-                "reason": "PDF_MISSING",
-                "pdf_path": str(pdf_path),
-                "pdf_sha256": None,
-                "page_numbers": [],
-                "attempts": [],
-            })
-        return None, None, None
-
     root = Path(project_root)
     local_failure: dict[str, Any] = {}
-    try:
-        active_pol = root / "config" / "opencode_models_policy.json"
-        example_pol = root / "config" / "opencode_models_policy.example.json"
-        pol = load_model_policy(active_pol if active_pol.is_file() else example_pol)
-        cat_cfg = pol.get("catalog") if isinstance(pol.get("catalog"), dict) else {}
+    pdf_sha = _sha256_file(pdf_path) if pdf_path and pdf_path.is_file() else None
 
-        def _res_cat(k: str, fb: str) -> Path:
-            v = Path(cat_cfg.get(k) or fb)
-            return v if v.is_absolute() else root / v
-
-        snap = load_model_catalog(
-            cache_path=_res_cat("cache_path", "data/runtime/opencode/go_models_cost.json"),
-            metadata_path=_res_cat("metadata_path", "data/runtime/opencode/go_models_cost.meta.json"),
-            project_root=root,
-            timeout_seconds=int(cat_cfg.get("timeout_seconds", 30)),
-        )
-    except Exception as exc:
-        try:
-            pdf_digest = _sha256_file(pdf_path)
-        except OSError:
-            pdf_digest = None
-        if isinstance(failure_out, dict):
-            failure_out.update({
-                "reason": f"VISION_SETUP_FAILED:{type(exc).__name__}",
-                "error": str(exc),
-                "pdf_path": str(pdf_path),
-                "pdf_sha256": pdf_digest,
-                "page_numbers": [],
-                "attempts": [],
-            })
-        return None, None, None
     scope = _build_mismatch_recovery_scope(
         source_text, candidate_translation or "", original_validation
     )
-    vision_scope_kwargs = (
-        {
-            "vision_scope_text": scope["source_context_text"],
-            "vision_target_text": scope["source_target_text"],
-            "mismatch_locations": scope["mismatch_locations"],
-        }
-        if scope
-        else {}
-    )
+    serialized_failure = _serialize_validation_failure(original_validation)
+
     try:
-        vis_ev = recover_subchunk_via_pdf_vision(
-            pdf_path=pdf_path,
-            sub_id=target_id,
-            sub_text=source_text,
+        arb_ev = arbitrate_numeric_mismatch_via_text_model(
+            target_id=target_id,
+            source_text=source_text,
+            candidate_translation=candidate_translation or "",
             out_dir=evidence_dir,
-            models=snap.models or [],
-            policy=pol,
             project_root=root,
+            validation_failure=serialized_failure,
+            scope=scope,
             context_brief=context_brief,
             failure_out=local_failure,
-            **vision_scope_kwargs,
         )
     except Exception as exc:
         if isinstance(failure_out, dict):
             failure_out.update({
-                "reason": f"VISION_EXCEPTION:{type(exc).__name__}",
+                "reason": f"TEXT_ARBITRATION_EXCEPTION:{type(exc).__name__}",
                 "error": str(exc),
-                "pdf_path": str(pdf_path),
-                "pdf_sha256": _sha256_file(pdf_path),
+                "pdf_path": str(pdf_path) if pdf_path else None,
+                "pdf_sha256": pdf_sha,
                 "page_numbers": [],
                 "attempts": [],
             })
         return None, None, None
 
-    if not vis_ev:
+    if not arb_ev:
         if isinstance(failure_out, dict):
             failure_out.update(local_failure or {
-                "reason": "VISION_RECOVERY_FAILED",
-                "pdf_path": str(pdf_path),
-                "pdf_sha256": _sha256_file(pdf_path),
+                "reason": "TEXT_ARBITRATION_FAILED",
+                "pdf_path": str(pdf_path) if pdf_path else None,
+                "pdf_sha256": pdf_sha,
                 "page_numbers": [],
                 "attempts": [],
             })
         return None, None, None
 
-    vis_zh = strip_vision_markers(str(vis_ev.get("visual_translation_zh") or ""))
-    vis_zh, _ = _split_translation_and_uncertain_segments(vis_zh)
-    vis_src = str(vis_ev.get("visual_source_transcription") or "").strip()
-    if not vis_zh or not vis_src:
+    arb_zh = strip_vision_markers(str(arb_ev.get("arbitrated_sentence_zh") or ""))
+    arb_zh, _ = _split_translation_and_uncertain_segments(arb_zh)
+    arb_zh = arb_zh.strip()
+    if not arb_zh:
         if isinstance(failure_out, dict):
             failure_out.update({
-                "reason": "EMPTY_VISION_OUTPUT",
-                "pdf_path": str(pdf_path),
-                "pdf_sha256": vis_ev.get("pdf_sha256") or _sha256_file(pdf_path),
-                "page_numbers": list(vis_ev.get("page_numbers") or []),
-                "attempts": list(vis_ev.get("attempts") or []),
+                "reason": "EMPTY_TEXT_ARBITRATION_OUTPUT",
+                "pdf_path": str(pdf_path) if pdf_path else None,
+                "pdf_sha256": pdf_sha,
+                "page_numbers": [],
+                "attempts": list(arb_ev.get("attempts") or []),
             })
         return None, None, None
 
     if (
-        "原文在此处截断" in vis_zh
-        or vis_zh.rstrip().endswith(("……", "..."))
-        or _contains_internal_placeholder_markers(vis_zh)
+        "原文在此处截断" in arb_zh
+        or arb_zh.rstrip().endswith(("……", "..."))
+        or _contains_internal_placeholder_markers(arb_zh)
     ):
         if isinstance(failure_out, dict):
             failure_out.update({
-                "reason": "TRUNCATED_OR_CONTAMINATED_VISION_OUTPUT",
-                "pdf_path": str(pdf_path),
-                "pdf_sha256": vis_ev.get("pdf_sha256") or _sha256_file(pdf_path),
-                "page_numbers": list(vis_ev.get("page_numbers") or []),
-                "attempts": list(vis_ev.get("attempts") or []),
+                "reason": "TRUNCATED_OR_CONTAMINATED_TEXT_ARBITRATION_OUTPUT",
+                "pdf_path": str(pdf_path) if pdf_path else None,
+                "pdf_sha256": pdf_sha,
+                "page_numbers": [],
+                "attempts": list(arb_ev.get("attempts") or []),
             })
         return None, None, None
 
-    final_translation = vis_zh
+    final_translation = arb_zh
     if scope and candidate_translation is not None:
         trans_start, trans_end = scope["translation_target_span"]
-        replacement_text = vis_zh
-        returned_sentence_count = len(_split_recovery_sentences(vis_src))
-        target_indices = scope["target_sentence_indices_in_context"]
-        target_first, target_last = int(target_indices[0]), int(target_indices[1])
-        if scope.get("translation_granularity") == "sentence" and returned_sentence_count > target_last:
-            recovered_sentences = _split_recovery_sentences(vis_zh)
-            if len(recovered_sentences) > target_last:
-                replacement_text = vis_zh[
-                    recovered_sentences[target_first][0]:recovered_sentences[target_last][1]
-                ]
         final_translation = (
             candidate_translation[:trans_start]
-            + replacement_text
+            + arb_zh
             + candidate_translation[trans_end:]
         )
+
     _atomic_write_text(out_path, final_translation.rstrip() + "\n")
     final_out_sha = _sha256_bytes(out_path.read_bytes())
-    _ev_file = evidence_dir / f"{target_id}.vision_recovery.json"
-    _ev_pages = list(vis_ev.get("page_numbers") or [])
-    if not _ev_pages and isinstance(vis_ev.get("region"), dict) and vis_ev["region"].get("page_number"):
-        _ev_pages = [int(vis_ev["region"]["page_number"])]
-    _pdf_sha = vis_ev.get("pdf_sha256") or _sha256_file(pdf_path)
+    _ev_file = evidence_dir / f"{target_id}.text_arbitration.json"
+    eff_source_text = str(arb_ev.get("source_target_text") or source_text)
+    eff_source_sha = _sha256_bytes(eff_source_text.encode("utf-8"))
 
-    enriched_ev = dict(vis_ev)
+    enriched_ev = dict(arb_ev)
     enriched_ev.update({
-        "pdf_path": str(pdf_path),
-        "pdf_sha256": _pdf_sha,
-        "page_numbers": _ev_pages,
+        "pdf_path": str(pdf_path) if pdf_path else None,
+        "pdf_sha256": pdf_sha,
+        "page_numbers": [],
         "original_pymupdf_sha256": input_sha,
-        "visual_source_sha256": vis_ev.get("visual_source_sha256") or _sha256_bytes(vis_src.encode("utf-8")),
+        "visual_source_transcription": eff_source_text,
+        "visual_source_sha256": eff_source_sha,
+        "visual_translation_zh": arb_zh,
         "final_translation_sha256": final_out_sha,
-        "original_validation_failure": _serialize_validation_failure(original_validation),
+        "original_validation_failure": serialized_failure,
         "mismatch_recovery_scope": scope,
         "post_recovery_validation": {
             "is_valid": None,
             "reason_code": "SKIPPED_BY_USER_REQUEST",
-            "summary": "Visual-model Chinese translation was accepted without translation content validation.",
+            "summary": "Text-model numeric arbitration sentence was accepted directly into translation without re-validation.",
         },
         "vision_translation_unvalidated": True,
-        "recovered_at": vis_ev.get("called_at") or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "recovered_at": arb_ev.get("called_at") or time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
     })
     _atomic_write_json(_ev_file, enriched_ev)
     _ev_sha = _sha256_bytes(_ev_file.read_bytes())
@@ -1751,23 +1700,24 @@ def _attempt_chunk_pdf_vision_recovery(
         "chunk_id": target_id,
         "state": "complete",
         "model_id": enriched_ev.get("model_id"),
-        "recovery_mode": "PDF_VISION_FALLBACK",
-        "pdf_path": str(pdf_path),
-        "pdf_sha256": _pdf_sha,
+        "recovery_mode": "TEXT_NUMERIC_ARBITRATION",
+        "pdf_path": str(pdf_path) if pdf_path else None,
+        "pdf_sha256": pdf_sha,
         "input_sha256": input_sha,
-        "visual_source_sha256": enriched_ev["visual_source_sha256"],
+        "visual_source_sha256": eff_source_sha,
         "vision_evidence_path": str(_ev_file),
         "vision_evidence_sha256": _ev_sha,
-        "page_numbers": _ev_pages,
-        "vision_schema_version": int(enriched_ev.get("schema_version") or 1),
+        "page_numbers": [],
+        "vision_schema_version": int(enriched_ev.get("schema_version") or 3),
         "original_validation_failure": enriched_ev.get("original_validation_failure"),
         "post_recovery_validation": enriched_ev.get("post_recovery_validation"),
         "mismatch_recovery_scope": scope,
+        "arbitration_decisions": enriched_ev.get("arbitration_decisions") or [],
         "vision_translation_unvalidated": True,
         "output_path": str(out_path),
         "output_sha256": final_out_sha,
     }
-    return rec, final_translation, vis_src
+    return rec, final_translation, eff_source_text
 
 
 _UNCERTAIN_SEGMENTS_BLOCK_RE = re.compile(
@@ -3168,11 +3118,11 @@ def _recover_chunk_fine_grained(
             "index": idx_sc,
             "sub_id": s_rec.get("sub_id"),
             "char_span": [pos, end_pos],
-            "source_mode": "pdf_vision_fallback" if s_rec.get("recovery_mode") == "PDF_VISION_FALLBACK" else "pymupdf_slice",
+            "source_mode": "text_numeric_arbitration" if s_rec.get("recovery_mode") == "TEXT_NUMERIC_ARBITRATION" else ("pdf_vision_fallback" if s_rec.get("recovery_mode") == "PDF_VISION_FALLBACK" else "pymupdf_slice"),
             "original_sub_sha256": _sha256_bytes(raw_sub.encode("utf-8")),
             "effective_source_sha256": _sha256_bytes(eff_sub.strip().encode("utf-8")),
         }
-        if s_rec.get("recovery_mode") == "PDF_VISION_FALLBACK":
+        if s_rec.get("recovery_mode") in _ACCEPTED_RECOVERY_MODES:
             ev_p = Path(str(s_rec.get("vision_evidence_path") or ""))
             sc_entry.update({
                 "vision_evidence_path": str(ev_p) if ev_p else None,
@@ -3256,7 +3206,7 @@ def _resolve_chunk_validation_source(
         }
 
     is_chunk_vision = (
-        old_record.get("recovery_mode") == "PDF_VISION_FALLBACK"
+        old_record.get("recovery_mode") in _ACCEPTED_RECOVERY_MODES
         or old_record.get("validation_source_mode") == "chunk_vision_recovery"
     )
     if is_chunk_vision:
@@ -3423,7 +3373,7 @@ def _resolve_chunk_validation_source(
                 "usable": False,
                 "reason": "SUBCHUNK_INCOMPLETE_OR_HASH_MISMATCH",
             }
-        if saved_sub.get("recovery_mode") == "PDF_VISION_FALLBACK":
+        if saved_sub.get("recovery_mode") in _ACCEPTED_RECOVERY_MODES:
             any_vision = True
             ev_path = Path(str(saved_sub.get("vision_evidence_path") or (chunk_diag_dir / "subchunks" / f"{sid}.vision_recovery.json")))
             if not ev_path.is_file():
@@ -4599,7 +4549,7 @@ def _translate_text_asset(
             source_chunk=src_chunk,
             translated_text=cur_text,
             paper_index=provenance_index,
-            vision_reviewer=_vision_reviewer,
+            vision_reviewer=None,
         )
         # Strict content-modification authority: provenance gate NEVER mutates body text directly.
         # Record candidate/warning evidence only so Reviewer adjudicates REPLACE or DELETE.
@@ -4734,7 +4684,7 @@ def _translate_text_asset(
                 )
             vision_translation_unvalidated = bool(
                 old.get("vision_translation_unvalidated")
-                or old.get("recovery_mode") == "PDF_VISION_FALLBACK"
+                or old.get("recovery_mode") in _ACCEPTED_RECOVERY_MODES
                 or old.get("validation_source_mode") in {"chunk_vision_recovery", "subchunk_vision_composite"}
             )
             _reuse_val = (
@@ -5857,7 +5807,7 @@ def _translate_text_asset(
         if provenance_gate_enabled:
             eff_source_for_gate = source_chunk
             if (
-                success_record.get("recovery_mode") == "PDF_VISION_FALLBACK"
+                success_record.get("recovery_mode") in _ACCEPTED_RECOVERY_MODES
                 and success_record.get("vision_evidence_path")
                 and Path(success_record["vision_evidence_path"]).is_file()
             ):
@@ -5997,7 +5947,7 @@ def _translate_text_asset(
             and verified_record.get("artifact_state") == "ARTIFACT_READY_CONFIRMED"
             and verified_record.get("job_id")
             and not verified_record.get("vision_translation_unvalidated")
-            and verified_record.get("recovery_mode") != "PDF_VISION_FALLBACK"
+            and verified_record.get("recovery_mode") not in _ACCEPTED_RECOVERY_MODES
         ):
             continue
         candidate = candidate_by_id.get(model_id)
@@ -7850,39 +7800,12 @@ def _adjudicate_and_filter_pdf_tail_pollution(
             cached = None
 
     if cached is None:
-        from scripts.opencode_model_catalog import load_model_catalog
-        from scripts.opencode_model_router import load_model_policy
-        from scripts.pdf_vision_fallback import adjudicate_pdf_page_suspected_spans
-
-        root = Path(project_root)
-        active_pol = root / "config" / "opencode_models_policy.json"
-        example_pol = root / "config" / "opencode_models_policy.example.json"
-        pol = load_model_policy(active_pol if active_pol.is_file() else example_pol)
-        cat_cfg = pol.get("catalog") if isinstance(pol.get("catalog"), dict) else {}
-
-        def _res_cat(k: str, fb: str) -> Path:
-            v = Path(cat_cfg.get(k) or fb)
-            return v if v.is_absolute() else root / v
-
-        snap = load_model_catalog(
-            cache_path=_res_cat("cache_path", "data/runtime/opencode/go_models_cost.json"),
-            metadata_path=_res_cat("metadata_path", "data/runtime/opencode/go_models_cost.meta.json"),
-            project_root=root,
-            timeout_seconds=int(cat_cfg.get("timeout_seconds", 30)),
-        )
-        res = adjudicate_pdf_page_suspected_spans(
-            pdf_path=pdf_path,
-            suspected_spans=suspected,
-            out_dir=diag_dir / "pdf_span_adjudication",
-            models=snap.models or [],
-            policy=pol,
-            project_root=root,
-        )
+        # Vision adjudication disabled by user policy; keep source text unmodified without calling vision models.
         cached = {
             "source_sha256": raw_sha,
-            "status": res.get("status"),
+            "status": "VISION_DISABLED_BY_USER_POLICY",
             "suspected_spans": suspected,
-            "judgments": res.get("judgments") or [],
+            "judgments": [],
         }
         _atomic_write_json(adj_path, cached)
 
