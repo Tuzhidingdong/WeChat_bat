@@ -197,6 +197,7 @@ jobs:
                       continue
                   introduced = sorted(current - base)
                   existing = sorted(current & base)
+                  new_failures.extend(f"Python {version} / {name}: {item}" for item in introduced)
                   rows.append(f"| {version} | {name} | {current_count} | {base_count} | {len(introduced)} | {len(existing)} |")
                   for label, items in (("本次新引入", introduced), ("Issue #4 base 已有", existing)):
                       if items:
@@ -220,8 +221,10 @@ jobs:
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as stream:
               stream.write("\n".join(summary) + "\n")
           print("\n".join(summary))
-          if missing:
-              raise SystemExit(f"Missing targeted reports: {', '.join(missing)}")
+          if missing or new_failures:
+              raise SystemExit(
+                  f"Issue #4 targeted regression gate failed: missing_reports={missing}, new_failures={len(new_failures)}"
+              )
           PY
 
   unit-tests:
@@ -327,6 +330,7 @@ jobs:
           ]
           details = []
           missing = []
+          new_failures = []
           for version in versions:
               current = report(Path("artifacts/current") / f"full-suite-py{version}.xml")
               baseline = report(Path("artifacts/issue4-base-full") / f"issue4-base-full-suite-py{version}.xml")
@@ -359,6 +363,8 @@ jobs:
               summary += ["", *details]
           if missing:
               summary += ["", f"**报告缺失，不能判定：** {', '.join(missing)}"]
+          if new_failures:
+              summary += ["", "**相对 Issue #4 固定基线新增的失败：**", *[f"- {item}" for item in new_failures]]
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as stream:
               stream.write("\n".join(summary) + "\n")
           print("\n".join(summary))
