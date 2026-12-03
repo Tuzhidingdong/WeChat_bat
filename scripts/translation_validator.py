@@ -547,10 +547,10 @@ def _detect_unit_scale_mismatches(norm_source: str, norm_translated: str) -> lis
 def _detect_paired_unit_scale_mismatches(norm_source: str, norm_translated: str) -> list[str]:
     """Flag SI scale changes only for aligned quantities, never count-only additions/removals."""
     mismatches: list[str] = []
-    number_pattern = r"[-+]?\\d+(?:,\\d{3})*(?:\\.\\d+)?(?:[eE][+-]?\\d+)?"
+    number_pattern = r"[-+]?\d+(?:,\d{3})*(?:\.\d+)?(?:[eE][+-]?\d+)?"
     for family, units in _UNIT_SCALE_FAMILIES.items():
         unit_pattern = "|".join(re.escape(unit) for unit in sorted(units, key=len, reverse=True))
-        pattern = re.compile(rf"(?<![0-9A-Za-z_.])(?P<number>{number_pattern})\\s*(?P<unit>{unit_pattern})(?![A-Za-z])", re.IGNORECASE)
+        pattern = re.compile(rf"(?<![0-9A-Za-z_.])(?P<number>{number_pattern})\s*(?P<unit>{unit_pattern})(?![A-Za-z])", re.IGNORECASE)
         src = [(m.group("number"), m.group("unit")) for m in pattern.finditer(norm_source)]
         tr = [(m.group("number"), m.group("unit")) for m in pattern.finditer(norm_translated)]
         matcher = SequenceMatcher(a=[n.replace(",", "") for n, _ in src],
@@ -836,10 +836,10 @@ def validate_translation_chunk(
     translated_numbers = Counter(translated_number_tokens)
 
     # Chemical formula stoichiometry is checked only for paired formula changes.
-    _chem_re = re.compile(r"\\b(?:[A-Z][a-z]?(?:\\d+(?:\\.\\d+)?)?){2,}\\b")
-    _glued_chem_word_re = re.compile(r"\\b([A-Z](?:[A-Za-z]?\\d+(?:\\.\\d+)?|[A-Z][a-z]?)*\\d+(?:\\.\\d+)?[A-Z]{0,2})(?=[a-z]{3,}\\b)")
-    _src_chem_text = _glued_chem_word_re.sub(r"\\1 ", re.sub(r"(?<=[A-Za-z])X(?=[A-Z]|1-[Xx])", "x", norm_source_num))
-    _tr_chem_text = _glued_chem_word_re.sub(r"\\1 ", re.sub(r"(?<=[A-Za-z])X(?=[A-Z]|1-[Xx])", "x", norm_translated_num))
+    _chem_re = re.compile(r"\b(?:[A-Z][a-z]?(?:\d+(?:\.\d+)?)?){2,}\b")
+    _glued_chem_word_re = re.compile(r"\b([A-Z](?:[A-Za-z]?\d+(?:\.\d+)?|[A-Z][a-z]?)*\d+(?:\.\d+)?[A-Z]{0,2})(?=[a-z]{3,}\b)")
+    _src_chem_text = _glued_chem_word_re.sub(r"\1 ", re.sub(r"(?<=[A-Za-z])X(?=[A-Z]|1-[Xx])", "x", norm_source_num))
+    _tr_chem_text = _glued_chem_word_re.sub(r"\1 ", re.sub(r"(?<=[A-Za-z])X(?=[A-Z]|1-[Xx])", "x", norm_translated_num))
     src_chem_tokens = [m.group(0) for m in _chem_re.finditer(_src_chem_text) if any(ch.isdigit() for ch in m.group(0))]
     tr_chem_tokens = [m.group(0) for m in _chem_re.finditer(_tr_chem_text) if any(ch.isdigit() for ch in m.group(0))]
     chem_pairs = _paired_token_differences(src_chem_tokens, tr_chem_tokens)
