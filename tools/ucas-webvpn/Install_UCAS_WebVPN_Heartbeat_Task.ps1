@@ -3,7 +3,7 @@ param(
 )
 
 $ErrorActionPreference = "Stop"
-$RepoRoot = Split-Path -Parent $PSScriptRoot
+$RepoRoot = Split-Path -Parent (Split-Path -Parent $PSScriptRoot)
 $RuntimeConfig = Join-Path $RepoRoot "config\windows_runtime.json"
 $HeartbeatScript = Join-Path $PSScriptRoot "vpn_heartbeat.py"
 $TaskName = "UCAS_WebVPN_Heartbeat"

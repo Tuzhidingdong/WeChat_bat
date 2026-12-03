@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 import unicodedata
 from collections import Counter
+from difflib import SequenceMatcher
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -543,6 +544,30 @@ def _detect_unit_scale_mismatches(norm_source: str, norm_translated: str) -> lis
     return mismatches
 
 
+def _detect_paired_unit_scale_mismatches(norm_source: str, norm_translated: str) -> list[str]:
+    """Flag SI scale changes only for aligned quantities, never count-only additions/removals."""
+    mismatches: list[str] = []
+    number_pattern = r"[-+]?\d+(?:,\d{3})*(?:\.\d+)?(?:[eE][+-]?\d+)?"
+    for family, units in _UNIT_SCALE_FAMILIES.items():
+        unit_pattern = "|".join(re.escape(unit) for unit in sorted(units, key=len, reverse=True))
+        pattern = re.compile(rf"(?<![0-9A-Za-z_.])(?P<number>{number_pattern})\s*(?P<unit>{unit_pattern})(?![A-Za-z])", re.IGNORECASE)
+        src = [(m.group("number"), m.group("unit")) for m in pattern.finditer(norm_source)]
+        tr = [(m.group("number"), m.group("unit")) for m in pattern.finditer(norm_translated)]
+        matcher = SequenceMatcher(a=[n.replace(",", "") for n, _ in src],
+                                  b=[n.replace(",", "") for n, _ in tr], autojunk=False)
+        changes: list[str] = []
+        for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+            if tag not in ("equal", "replace"):
+                continue
+            for offset in range(min(i2 - i1, j2 - j1)):
+                su, tu = src[i1 + offset][1], tr[j1 + offset][1]
+                if su.casefold() != tu.casefold():
+                    changes.append(f"{src[i1 + offset][0]} {su} -> {tr[j1 + offset][0]} {tu}")
+        if changes:
+            mismatches.append(f"{family}: {changes}")
+    return mismatches
+
+
 def _extract_sci_tokens(text: str) -> Counter[str]:
     cleaned = _strip_zero_width(text).replace("\u2212", "-").translate(_SUPERSCRIPT_TRANS)
     cleaned = re.sub(r"(10)\^?\{([+-]?\d+)\}", r"\1^\2", cleaned)
@@ -644,6 +669,22 @@ def _locate_mismatches(
     scan_side(source_text, missing_numbers, "source")
     scan_side(translated_text, extra_numbers, "translation")
     return classification, locations
+
+
+def _paired_token_differences(source_tokens: list[str], translated_tokens: list[str]) -> list[tuple[str, str]]:
+    """Return changed values at aligned positions; ignore unmatched insertions/deletions."""
+    canonical = lambda token: token.replace(",", "")
+    matcher = SequenceMatcher(a=[canonical(t) for t in source_tokens],
+                              b=[canonical(t) for t in translated_tokens], autojunk=False)
+    differences: list[tuple[str, str]] = []
+    for tag, i1, i2, j1, j2 in matcher.get_opcodes():
+        if tag != "replace":
+            continue
+        for offset in range(min(i2 - i1, j2 - j1)):
+            left, right = source_tokens[i1 + offset], translated_tokens[j1 + offset]
+            if canonical(left) != canonical(right):
+                differences.append((left, right))
+    return differences
 
 
 def validate_translation_chunk_v2(
@@ -776,223 +817,37 @@ def validate_translation_chunk(
             notes=notes,
         )
 
-    # 3. Numeric multiset check with explainable scientific/localization rules
+    # 3. Compare only aligned numeric values. Unmatched additions/deletions are ignored.
     norm_translated = normalize_for_numeric_check(translated_text)
     norm_source_num = normalize_for_numeric_check(_strip_dois_for_numeric_check(source_text))
     norm_translated_num = normalize_for_numeric_check(_strip_dois_for_numeric_check(translated_text))
-    source_numbers = Counter(TRANSLATION_NUMBER_RE.findall(norm_source_num))
-    translated_numbers = Counter(TRANSLATION_NUMBER_RE.findall(norm_translated_num))
+    source_number_tokens = TRANSLATION_NUMBER_RE.findall(norm_source_num)
+    translated_number_tokens = TRANSLATION_NUMBER_RE.findall(norm_translated_num)
+    paired_number_diffs = _paired_token_differences(source_number_tokens, translated_number_tokens)
 
-    adj_src = Counter(source_numbers)
-    adj_tr = Counter(translated_numbers)
+    missing_numbers: dict[str, int] = {}
+    extra_numbers: dict[str, int] = {}
+    for source_token, translated_token in paired_number_diffs:
+        missing_numbers[source_token] = missing_numbers.get(source_token, 0) + 1
+        extra_numbers[translated_token] = extra_numbers.get(translated_token, 0) + 1
 
-    if adj_tr != adj_src:
-        # 3a-0. Equivalent thousands-separator formatting (e.g. "2,450" <-> "2450")
-        for src_tok in list((adj_src - adj_tr).keys()):
-            if _THOUSANDS_RE.match(src_tok):
-                plain = src_tok.replace(",", "")
-                extra_plain = adj_tr.get(plain, 0) - adj_src.get(plain, 0)
-                missing_sep = adj_src.get(src_tok, 0) - adj_tr.get(src_tok, 0)
-                pair = min(extra_plain, missing_sep)
-                if pair > 0:
-                    adj_src[src_tok] -= pair
-                    if adj_src[src_tok] <= 0:
-                        del adj_src[src_tok]
-                    adj_tr[plain] -= pair
-                    if adj_tr[plain] <= 0:
-                        del adj_tr[plain]
-                    notes.append(f"thousands_sep:{src_tok}->{plain}(x{pair})")
-        for tr_tok in list((adj_tr - adj_src).keys()):
-            if _THOUSANDS_RE.match(tr_tok):
-                plain = tr_tok.replace(",", "")
-                missing_plain = adj_src.get(plain, 0) - adj_tr.get(plain, 0)
-                extra_sep = adj_tr.get(tr_tok, 0) - adj_src.get(tr_tok, 0)
-                pair = min(missing_plain, extra_sep)
-                if pair > 0:
-                    adj_src[plain] -= pair
-                    if adj_src[plain] <= 0:
-                        del adj_src[plain]
-                    adj_tr[tr_tok] -= pair
-                    if adj_tr[tr_tok] <= 0:
-                        del adj_tr[tr_tok]
-                    notes.append(f"thousands_sep:{plain}->{tr_tok}(x{pair})")
+    notes: list[str] = []
+    source_numbers = Counter(source_number_tokens)
+    translated_numbers = Counter(translated_number_tokens)
 
-        # 3a-pre. Explainable percentage range repetition: "10 to 20%" -> "10% 至 20%"
-        for m in _RANGE_PCT_RE.finditer(source_text or ""):
-            bare_num = m.group(1)
-            end_num = m.group(2)
-            pct_num = f"{bare_num}%"
-            if (
-                adj_src.get(bare_num, 0) > 0
-                and adj_tr.get(pct_num, 0) > 0
-                and re.search(
-                    rf"(?<![0-9_.]){re.escape(bare_num)}%\s*(?:to|and|–|—|-|~|至|到)\s*{re.escape(end_num)}%",
-                    translated_text or "",
-                )
-            ):
-                adj_src[bare_num] -= 1
-                if adj_src[bare_num] <= 0:
-                    del adj_src[bare_num]
-                adj_tr[pct_num] -= 1
-                if adj_tr[pct_num] <= 0:
-                    del adj_tr[pct_num]
-                notes.append(f"pct_range_repeat:{bare_num}->{pct_num}")
-
-        # 3a. Explainable date & unit-rate localization in translated text
-        extra_tr = adj_tr - adj_src
-        if extra_tr:
-            for month_word, month_num in MONTH_NAME_TO_NUM.items():
-                if month_num not in extra_tr:
-                    continue
-                flags = 0 if month_word == "may" else re.IGNORECASE
-                pattern = rf"\bMay\b" if month_word == "may" else rf"\b{month_word}\b"
-                source_month_hits = len(re.findall(pattern, norm_source, flags))
-                zh_month_hits = len(re.findall(rf"(?<!\d){month_num}\s*月", norm_translated))
-                explainable = min(extra_tr[month_num], source_month_hits, zh_month_hits)
-                if explainable > 0:
-                    adj_tr[month_num] -= explainable
-                    if adj_tr[month_num] <= 0:
-                        del adj_tr[month_num]
-                    notes.append(f"month:{month_word}->{month_num}月(x{explainable})")
-            if "1" in extra_tr:
-                per_hits = len(re.findall(r"\bper\b", norm_source, re.IGNORECASE))
-                zh_per_one_hits = len(
-                    re.findall(r"每[^\d\n]{0,8}(?<![0-9_.])1(?![0-9.])", norm_translated)
-                )
-                explainable = min(extra_tr["1"], per_hits, zh_per_one_hits)
-                if explainable > 0:
-                    adj_tr["1"] -= explainable
-                    if adj_tr["1"] <= 0:
-                        del adj_tr["1"]
-                    notes.append(f"per->每1(x{explainable})")
-
-            # 3b. Explainable range-unit negative-exponent repetition:
-            # e.g. "1407 to 1388 cm-1" -> "1407 cm-1 到 1388 cm-1"
-            range_unit_exps = Counter(m.group(1).replace("−", "-") for m in _RANGE_NEG_UNIT_RE.finditer(norm_source or ""))
-            tr_unit_exps = Counter(m.group(1).replace("−", "-") for m in _UNIT_NEGATIVE_EXPONENT_RE.finditer(norm_translated))
-            src_unit_exps = Counter(m.group(1).replace("−", "-") for m in _UNIT_NEGATIVE_EXPONENT_RE.finditer(norm_source))
-            for exp_tok, range_count in range_unit_exps.items():
-                if exp_tok not in extra_tr:
-                    continue
-                unit_exp_increase = max(0, tr_unit_exps[exp_tok] - src_unit_exps[exp_tok])
-                explainable = min(extra_tr[exp_tok], range_count, unit_exp_increase)
-                if explainable > 0:
-                    adj_tr[exp_tok] -= explainable
-                    if adj_tr[exp_tok] <= 0:
-                        del adj_tr[exp_tok]
-                    notes.append(f"range_unit_repeat:{exp_tok}(x{explainable})")
-
-            # 3b-2. Explainable grouped subpanel figure reference repetition:
-            # e.g. "Fig. 1c, d" -> "图 1c 和图 1d"
-            grouped_fig_nums = Counter(m.group(1) for m in _GROUPED_SUBPANEL_ID_RE.finditer(source_text or ""))
-            for fig_num, grp_hits in grouped_fig_nums.items():
-                if fig_num not in extra_tr:
-                    continue
-                zh_fig_repeats = len(
-                    re.findall(rf"(?:补充图|图|表|图式|公式|Fig\.?|Table)\s*{re.escape(fig_num)}\s*[a-zA-Z]", translated_text or "", re.IGNORECASE)
-                )
-                src_fig_single = len(
-                    re.findall(rf"(?:Supplementary\s+Figs?\.?|Figs?\.?|Figures?|Tables?|Schemes?|Eqs?\.?)\s*{re.escape(fig_num)}\s*[a-zA-Z]", source_text or "", re.IGNORECASE)
-                )
-                extra_allowed = max(0, zh_fig_repeats - src_fig_single)
-                explainable = min(extra_tr[fig_num], grp_hits, extra_allowed)
-                if explainable > 0:
-                    adj_tr[fig_num] -= explainable
-                    if adj_tr[fig_num] <= 0:
-                        del adj_tr[fig_num]
-                    notes.append(f"grouped_id_repeat:{fig_num}(x{explainable})")
-
-            # 3b-3. Explainable bilingual parenthetical English title/license citation
-            # e.g. "知识共享署名4.0国际许可协议（Creative Commons Attribution 4.0 International License）"
-            extra_tr_after = adj_tr - adj_src
-            if extra_tr_after:
-                paren_nums: Counter[str] = Counter()
-                for pm in _BILINGUAL_PAREN_RE.finditer(translated_text or ""):
-                    inner = pm.group(1)
-                    if len(re.findall(r"\b[A-Za-z]{2,}\b", inner)) < 2:
-                        continue
-                    if _SCI_UNIT_HINT_RE.search(inner):
-                        continue
-                    for tok in TRANSLATION_NUMBER_RE.findall(normalize_for_numeric_check(inner)):
-                        if source_numbers.get(tok, 0) > 0:
-                            paren_nums[tok] += 1
-                for tok, p_cnt in paren_nums.items():
-                    if tok in extra_tr_after:
-                        explainable = min(extra_tr_after[tok], p_cnt)
-                        if explainable > 0:
-                            adj_tr[tok] -= explainable
-                            if adj_tr[tok] <= 0:
-                                del adj_tr[tok]
-                            notes.append(f"bilingual_paren:{tok}(x{explainable})")
-
-        # 3c. Explainable dimension shorthand localization (e.g. 2D -> 二维)
-        extra_src = adj_src - adj_tr
-        if extra_src:
-            for dim_num, dim_zh in DIM_WORD_MAP.items():
-                if dim_num not in extra_src:
-                    continue
-                src_dim_hits = len(re.findall(rf"\b{dim_num}D\b", norm_source))
-                zh_dim_hits = len(re.findall(dim_zh, norm_translated))
-                explainable = min(extra_src[dim_num], src_dim_hits, zh_dim_hits)
-                if explainable > 0:
-                    adj_src[dim_num] -= explainable
-                    if adj_src[dim_num] <= 0:
-                        del adj_src[dim_num]
-                    notes.append(f"dim:{dim_num}D->{dim_zh}(x{explainable})")
-
-        # 3c-zh. Bounded Chinese numeral equivalence (e.g. '100-qubit' -> '百量子比特')
-        _zh_num_map = {
-            "100": ("一百", "百"),
-            "1000": ("一千", "千"),
-            "10000": ("一万", "万"),
-            "4": ("四",),
-        }
-        extra_src_zh = adj_src - adj_tr
-        for num_tok, zh_forms in _zh_num_map.items():
-            if num_tok not in extra_src_zh:
-                continue
-            zh_hits = sum(len(re.findall(zf, translated_text or "")) for zf in zh_forms)
-            explainable = min(extra_src_zh[num_tok], zh_hits)
-            if explainable > 0:
-                adj_src[num_tok] -= explainable
-                if adj_src[num_tok] <= 0:
-                    del adj_src[num_tok]
-                notes.append(f"zh_num:{num_tok}(x{explainable})")
-
-    missing_numbers = dict(adj_src - adj_tr)
-    extra_numbers = dict(adj_tr - adj_src)
-
-    # Reconcile PDF concatenated page ranges (e.g. '876883' in source vs '876–883' in translation)
-    for m_num in list(missing_numbers.keys()):
-        if m_num.isdigit() and len(m_num) in (4, 6, 8) and len(m_num) % 2 == 0:
-            half = len(m_num) // 2
-            p1, p2 = m_num[:half], m_num[half:]
-            if p1 in extra_numbers and p2 in extra_numbers and re.search(rf"\b{p1}\s*[–—-]\s*{p2}\b", translated_text or ""):
-                pair = min(missing_numbers[m_num], extra_numbers[p1], extra_numbers[p2])
-                if pair > 0:
-                    missing_numbers[m_num] -= pair
-                    if missing_numbers[m_num] <= 0:
-                        del missing_numbers[m_num]
-                    extra_numbers[p1] -= pair
-                    if extra_numbers[p1] <= 0:
-                        del extra_numbers[p1]
-                    extra_numbers[p2] -= pair
-                    if extra_numbers[p2] <= 0:
-                        del extra_numbers[p2]
-                    notes.append(f"pdf_page_range:{m_num}->{p1}-{p2}(x{pair})")
-
-    # 3c. Chemical formula stoichiometry check (e.g. ZnCl2 vs ZnCl3)
-    # Normalize stoichiometry variable X (e.g. GeXSi1-X -> GexSi1-x) without affecting element symbols,
-    # and separate PDF hyphen-dropped compound words (e.g. H2Oderived -> H2O derived).
+    # Chemical formula stoichiometry is checked only for paired formula changes.
     _chem_re = re.compile(r"\b(?:[A-Z][a-z]?(?:\d+(?:\.\d+)?)?){2,}\b")
     _glued_chem_word_re = re.compile(r"\b([A-Z](?:[A-Za-z]?\d+(?:\.\d+)?|[A-Z][a-z]?)*\d+(?:\.\d+)?[A-Z]{0,2})(?=[a-z]{3,}\b)")
     _src_chem_text = _glued_chem_word_re.sub(r"\1 ", re.sub(r"(?<=[A-Za-z])X(?=[A-Z]|1-[Xx])", "x", norm_source_num))
     _tr_chem_text = _glued_chem_word_re.sub(r"\1 ", re.sub(r"(?<=[A-Za-z])X(?=[A-Z]|1-[Xx])", "x", norm_translated_num))
-    src_chem = Counter(m.group(0) for m in _chem_re.finditer(_src_chem_text) if any(ch.isdigit() for ch in m.group(0)))
-    tr_chem = Counter(m.group(0) for m in _chem_re.finditer(_tr_chem_text) if any(ch.isdigit() for ch in m.group(0)))
-    for chem_tok, cnt in (src_chem - tr_chem).items():
+    src_chem_tokens = [m.group(0) for m in _chem_re.finditer(_src_chem_text) if any(ch.isdigit() for ch in m.group(0))]
+    tr_chem_tokens = [m.group(0) for m in _chem_re.finditer(_tr_chem_text) if any(ch.isdigit() for ch in m.group(0))]
+    chem_pairs = _paired_token_differences(src_chem_tokens, tr_chem_tokens)
+    src_chem = Counter(source for source, _ in chem_pairs)
+    tr_chem = Counter(translated for _, translated in chem_pairs)
+    for chem_tok, cnt in src_chem.items():
         missing_numbers[chem_tok] = missing_numbers.get(chem_tok, 0) + cnt
-    for chem_tok, cnt in (tr_chem - src_chem).items():
+    for chem_tok, cnt in tr_chem.items():
         extra_numbers[chem_tok] = extra_numbers.get(chem_tok, 0) + cnt
 
     # 4. Percentage-specific diff
@@ -1006,16 +861,17 @@ def validate_translation_chunk(
         }
 
     # 5. Unit scale check
-    unit_mismatches = _detect_unit_scale_mismatches(norm_source, norm_translated)
+    unit_mismatches = _detect_paired_unit_scale_mismatches(norm_source, norm_translated)
 
     # 6. Scientific notation check (only flag if explicit sci tokens differ)
-    src_sci = _extract_sci_tokens(norm_source)
-    tr_sci = _extract_sci_tokens(norm_translated)
+    src_sci_tokens = list(_extract_sci_tokens(norm_source).elements())
+    tr_sci_tokens = list(_extract_sci_tokens(norm_translated).elements())
+    sci_pairs = _paired_token_differences(src_sci_tokens, tr_sci_tokens)
     sci_mismatches: dict[str, list[str]] = {}
-    if src_sci != tr_sci:
+    if sci_pairs:
         sci_mismatches = {
-            "missing": list((src_sci - tr_sci).elements()),
-            "extra": list((tr_sci - src_sci).elements()),
+            "missing": [source for source, _ in sci_pairs],
+            "extra": [translated for _, translated in sci_pairs],
         }
 
     # 7. Identifier check (contextualize if numbers differ)

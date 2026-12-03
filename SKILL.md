@@ -1,10 +1,10 @@
-# WeChat_control Skill — Compatibility Entry
+# WeChat Control
 
-The canonical Skill specification is maintained at:
-.agents/skills/wechat-control/SKILL.md
+This repository contains the active WeChat runtime and its operating instructions. It does not contain a second, copied Skill/runtime bundle.
 
-This root file exists for tools that discover SKILL.md at the repository root. Do not maintain a second set of workflow or model rules here.
+For every task:
+1. Read [AGENTS.md](AGENTS.md).
+2. Read [docs/REPO_MAP.md](docs/REPO_MAP.md).
+3. Open only the task-specific implementation and tests.
 
-For repository navigation, start with AGENTS.md and docs/REPO_MAP.md. Read the canonical Skill only for a Skill-specific task, then load the smallest task-specific document set.
-
-Key boundaries: root scripts/, tests/, config/, and docs/ are authoritative for this repository; the copies under .agents/skills/wechat-control/ are a portable distribution snapshot. All automated delivery remains draft-only; public publishing, scheduled publication, and fan mass-send are outside the supported workflow.
+Root `scripts/`, `tests/`, `config/` and `docs/` are authoritative. The supported automated workflow is draft-only; publishing, scheduled publication, review submission and mass-send are outside its scope.
