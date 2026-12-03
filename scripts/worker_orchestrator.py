@@ -2049,6 +2049,10 @@ def _attempt_deterministic_local_repair(
     """Attempt strictly deterministic, zero-token local repair for uniquely resolvable DOI or placeholder errors.
     Never guesses DOI suffixes, never strips suffixes generically, and never auto-deletes numeric/chemical tokens.
     """
+    from scripts.translation_validator import DOI_VALIDATION_ENABLED, PLACEHOLDER_VALIDATION_ENABLED
+
+    if not DOI_VALIDATION_ENABLED and not PLACEHOLDER_VALIDATION_ENABLED:
+        return candidate_text, []
     if not candidate_text or validation is None:
         return candidate_text, []
     repaired = candidate_text
@@ -4040,8 +4044,9 @@ def _execute_translation_attempt(
             _atomic_write_text(output_path, base_draft_for_patch)
         if _is_validation_valid(validation) and protection_manifest is not None and getattr(protection_manifest, "items", None):
             from scripts.scientific_protection import restore_and_verify_placeholders
+            from scripts.translation_validator import PLACEHOLDER_VALIDATION_ENABLED
             _restored_text, _ph_chk = restore_and_verify_placeholders(translated_text, protection_manifest)
-            if _ph_chk.ok and _restored_text != translated_text:
+            if (_ph_chk.ok or not PLACEHOLDER_VALIDATION_ENABLED) and _restored_text != translated_text:
                 translated_text = _restored_text
                 # Restoring protected identifiers changes the output bytes. Refresh
                 # the attempt's staging file and ready marker as well as its snapshot
@@ -4660,8 +4665,9 @@ def _translate_text_asset(
             existing_text = output_path.read_text(encoding="utf-8", errors="replace")
             if re.search(r"⟦P\d+⟧", existing_text) and getattr(_contract_manifest, "items", None):
                 from scripts.scientific_protection import restore_and_verify_placeholders
+                from scripts.translation_validator import PLACEHOLDER_VALIDATION_ENABLED
                 _restored_existing, _ph_chk = restore_and_verify_placeholders(existing_text, _contract_manifest)
-                if _ph_chk.ok and not re.search(r"⟦P\d+⟧", _restored_existing):
+                if (_ph_chk.ok or not PLACEHOLDER_VALIDATION_ENABLED) and not re.search(r"⟦P\d+⟧", _restored_existing):
                     existing_text = _restored_existing
                     _atomic_write_text(output_path, existing_text)
                     old = dict(old)
@@ -4978,8 +4984,9 @@ def _translate_text_asset(
                     continue
                 if _contract_manifest.items:
                     from scripts.scientific_protection import restore_and_verify_placeholders
+                    from scripts.translation_validator import PLACEHOLDER_VALIDATION_ENABLED
                     restored_text, ph_chk = restore_and_verify_placeholders(text, _contract_manifest)
-                    if ph_chk.ok:
+                    if ph_chk.ok or not PLACEHOLDER_VALIDATION_ENABLED:
                         text = restored_text.strip()
                 recheck = validate_translation_chunk(source_chunk, text)
                 if not _is_validation_valid(recheck):
@@ -5153,8 +5160,9 @@ def _translate_text_asset(
                         saved_for_check = saved_draft
                         if _contract_manifest.items:
                             from scripts.scientific_protection import restore_and_verify_placeholders
+                            from scripts.translation_validator import PLACEHOLDER_VALIDATION_ENABLED
                             _restored_saved, _ph_chk = restore_and_verify_placeholders(saved_draft, _contract_manifest)
-                            if _ph_chk.ok:
+                            if _ph_chk.ok or not PLACEHOLDER_VALIDATION_ENABLED:
                                 saved_for_check = _restored_saved
                         recheck = validate_translation_chunk(source_chunk, saved_for_check)
                         if _is_numeric_validation_failure(recheck):

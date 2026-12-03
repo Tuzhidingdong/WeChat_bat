@@ -154,27 +154,48 @@ def test_cover_and_figure_upload_isolation_helpers():
 
 def test_numeric_validation_disabled_by_default_and_skips_arbitration(tmp_path: Path):
     assert translation_validator.NUMERIC_VALIDATION_ENABLED is False
+    assert translation_validator.DOI_VALIDATION_ENABLED is False
+    assert translation_validator.PLACEHOLDER_VALIDATION_ENABLED is False
 
-    # Numeric, percentage, unit, scientific notation, and chemical formula diffs do NOT block
+    # Numeric, percentage, unit, scientific notation, chemical formula, and DOI diffs do NOT block
     res = translation_validator.validate_translation_chunk(
-        "The yield reached 98.5% at 450 K with 1.2e-4 mol/L CO2.",
-        "产率在 45 K 下达到 98%，二氧化碳浓度为 1.2 mol/L。",
+        "The yield reached 98.5% at 450 K with 1.2e-4 mol/L CO2. See 10.1038/s41467-024-45990-w.",
+        "产率在 45 K 下达到 98%，二氧化碳浓度为 1.2 mol/L。详情见 10.1038/wrong-doi。",
     )
     assert res.is_valid is True
     assert res.reason_code == "PASS"
     assert res.blocking_errors == []
 
+    # Placeholder mismatches in validate_translation_chunk_v2 do NOT block either
+    from scripts.scientific_protection import protect_high_risk_identifiers
+
+    protected_src, manifest = protect_high_risk_identifiers(
+        "See 10.1038/s41467-024-45990-w.",
+        chunk_id="chunk_01",
+        attempt_id="att_1",
+    )
+    res_v2 = translation_validator.validate_translation_chunk_v2(
+        protected_src,
+        "详情请见相关文献。",
+        protection_manifest=manifest,
+    )
+    assert res_v2.is_valid is True
+    assert res_v2.reason_code == "PASS"
+
+    # Deterministic local repair is bypassed
+    repaired_txt, repairs = worker_orchestrator._attempt_deterministic_local_repair(
+        "See 10.1038/s41467-024-45990-w.",
+        "详情请见 ⟦ P01 ⟧。",
+        res_v2,
+        manifest,
+    )
+    assert repaired_txt == "详情请见 ⟦ P01 ⟧。"
+    assert repairs == []
+
     # Non-numeric structural checks still block
     res_empty = translation_validator.validate_translation_chunk("Hello world.", "   ")
     assert res_empty.is_valid is False
     assert res_empty.reason_code == "EMPTY_OUTPUT"
-
-    res_doi = translation_validator.validate_translation_chunk(
-        "See 10.1038/s41467-024-45990-w for details.",
-        "详情请见 10.1038/wrong-doi。",
-    )
-    assert res_doi.is_valid is False
-    assert res_doi.reason_code == "DOI_MISMATCH"
 
     # Orchestrator numeric failure check & recovery/arbitration are completely bypassed
     fake_num_fail = SimpleNamespace(is_valid=False, reason_code="NUMERIC_MISMATCH", blocking_errors=["NUMERIC_MISMATCH"])

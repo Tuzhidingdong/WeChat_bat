@@ -646,9 +646,11 @@ def _locate_mismatches(
     return classification, locations
 
 
-# Global switch: numeric/unit/percentage/scientific-notation validation is disabled by user policy.
-# Non-numeric integrity checks (empty output, Chinese output, patch residue, placeholders, DOI, untranslated prose) remain active.
+# Global switches: numeric, DOI, and placeholder blocking validations are disabled by user policy.
+# Core non-numeric integrity checks (empty output, Chinese output, patch residue, untranslated prose) remain active.
 NUMERIC_VALIDATION_ENABLED = False
+DOI_VALIDATION_ENABLED = False
+PLACEHOLDER_VALIDATION_ENABLED = False
 
 
 def validate_translation_chunk_v2(
@@ -658,14 +660,19 @@ def validate_translation_chunk_v2(
     *,
     provenance_mode: bool | None = None,
     check_numeric: bool | None = None,
+    check_doi: bool | None = None,
+    check_placeholders: bool | None = None,
 ) -> TranslationValidationResult:
     """V2 validation entry: verify/restore L1 placeholders first, then run unified validation."""
     text_to_validate = translated_text
+    eff_check_placeholders = (
+        PLACEHOLDER_VALIDATION_ENABLED if check_placeholders is None else bool(check_placeholders)
+    )
     if protection_manifest is not None:
         from scripts.scientific_protection import restore_and_verify_placeholders
 
         restored, check = restore_and_verify_placeholders(translated_text, protection_manifest)
-        if not check.ok:
+        if not check.ok and eff_check_placeholders:
             return TranslationValidationResult(
                 is_valid=False,
                 reason_code="PLACEHOLDER_MISMATCH",
@@ -678,6 +685,7 @@ def validate_translation_chunk_v2(
         text_to_validate,
         provenance_mode=provenance_mode,
         check_numeric=check_numeric,
+        check_doi=check_doi,
     )
 
 
@@ -687,6 +695,7 @@ def validate_translation_chunk(
     *,
     provenance_mode: bool | None = None,
     check_numeric: bool | None = None,
+    check_doi: bool | None = None,
 ) -> TranslationValidationResult:
     """Validate translation completeness, scientific numeric/unit/DOI preservation, and prose coverage."""
     if not translated_text or not translated_text.strip():
@@ -761,8 +770,10 @@ def validate_translation_chunk(
     else:
         use_provenance = bool(provenance_mode)
 
+    eff_check_doi = DOI_VALIDATION_ENABLED if check_doi is None else bool(check_doi)
+
     if use_provenance:
-        if doi_mismatches:
+        if doi_mismatches and eff_check_doi:
             return TranslationValidationResult(
                 is_valid=False,
                 reason_code="DOI_MISMATCH",
@@ -784,8 +795,9 @@ def validate_translation_chunk(
         return TranslationValidationResult(
             is_valid=True,
             reason_code="PASS",
-            summary="结构与基础完整性校验通过（双向数字比较已由双层溯源门禁接管）。",
+            summary="结构与基础完整性校验通过（双向数字及 DOI 校验已按配置跳过）。",
             notes=notes,
+            warnings=([f"IGNORED_DOI_MISMATCH: {doi_mismatches}"] if doi_mismatches else []),
         )
 
     # 3. Numeric multiset check with explainable scientific/localization rules
@@ -1067,7 +1079,10 @@ def validate_translation_chunk(
     informational_diagnostics: list[str] = list(notes)
 
     if doi_mismatches:
-        blocking_errors.append(f"DOI_MISMATCH: {doi_mismatches}")
+        if eff_check_doi:
+            blocking_errors.append(f"DOI_MISMATCH: {doi_mismatches}")
+        else:
+            warnings.append(f"IGNORED_DOI_MISMATCH: {doi_mismatches}")
     if untranslated_spans:
         blocking_errors.append(f"UNTRANSLATED_PROSE: {len(untranslated_spans)} spans")
 
