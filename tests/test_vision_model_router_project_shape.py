@@ -370,6 +370,76 @@ class RouterProjectShapeTests(unittest.TestCase):
             self.assertIn("-P", captured["cmd"][:3])
         self.assertEqual(captured["kwargs"].get("env"), {"PWD": tmp, "NO_COLOR": "1"})
 
+    def test_completed_refresh_with_artifact_path_persists_staging_without_name_error(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from scripts import opencode_cli_runner as cli
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            job_id = "cli-" + "b" * 32
+            job_dir = root / "data" / "runtime" / "opencode" / "cli_jobs" / job_id
+            job_dir.mkdir(parents=True)
+            events_path = job_dir / "events.jsonl"
+            events_path.write_text(
+                json.dumps({
+                    "type": "text",
+                    "sessionID": "ses_test_artifact",
+                    "part": {"id": "prt_1", "messageID": "msg_1", "type": "text", "text": "OK"},
+                }) + "\n"
+                + json.dumps({
+                    "type": "step_finish",
+                    "sessionID": "ses_test_artifact",
+                    "part": {"id": "prt_2", "messageID": "msg_1", "type": "step-finish", "reason": "stop", "tokens": {"input": 10, "output": 2, "reasoning": 0, "cache": {"read": 0, "write": 0}}},
+                }) + "\n",
+                encoding="utf-8",
+            )
+            artifact_path = root / "outputs" / "writer_attempt.md"
+            (job_dir / "job.json").write_text(json.dumps({
+                "job_id": job_id,
+                "role": "writer",
+                "worker_slot": "writer_slot_2",
+                "model_id": "nvidia/stepfun-ai/step-5-preview",
+                "attempt_id": "attempt_2",
+                "input_signature": "sig-2",
+                "task_sha256": "task-2",
+                "agent_policy_sha256": "agent-2",
+                "artifact_path": str(artifact_path.resolve()),
+                "result_path": None,
+                "created_at": "2026-12-04T12:00:00+00:00",
+                "events_path": str(events_path.resolve()),
+                "state": "running",
+                "pid": None,
+                "supervisor_pid": None,
+                "process_start_token": None,
+                "exit_code": None,
+                "requested_session_id": None,
+            }), encoding="utf-8")
+            (job_dir / f"{job_id}.supervisor.json").write_text(json.dumps({
+                "schema_version": 3,
+                "job_id": job_id,
+                "attempt_id": job_id,
+                "chunk_id": job_id,
+                "supervisor_pid": 0,
+                "child_pid": 0,
+                "supervisor_start_token": None,
+                "child_start_token": None,
+                "remote_state": "completed",
+                "local_state": "result_collected",
+                "child_exit_code": 0,
+                "output_path": str(events_path.resolve()),
+                "updated_at": "2026-12-04T12:00:05+00:00",
+            }), encoding="utf-8")
+
+            client = cli.OpenCodeCLIClient()
+            with patch.object(cli, "_pid_running", return_value=False):
+                _paths, record = client._refresh(root, job_id)
+            from scripts.worker_artifacts import worker_artifact_paths
+            self.assertEqual(record.get("state"), "completed")
+            self.assertTrue(worker_artifact_paths(artifact_path)["staging"].is_file())
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -82,7 +82,7 @@ class ModelNotAuthorizedError(OpenCodeCLIError, ValueError):
         )
 
 
-def __worker_artifact_identity(record: dict[str, Any]) -> dict[str, str]:
+def _worker_artifact_identity(record: dict[str, Any]) -> dict[str, str]:
     from scripts.worker_artifacts import worker_artifact_identity_from_job
     return worker_artifact_identity_from_job(record)
 
@@ -2694,7 +2694,7 @@ class OpenCodeCLIClient:
                     role=record["role"],
                     model_id=record["model_id"],
                     input_signature=str(record.get("input_signature") or ""),
-                    identity=__worker_artifact_identity(record),
+                    identity=_worker_artifact_identity(record),
                 )
             if record.get("result_path"):
                 _atomic_text(Path(record["result_path"]), final_text)
