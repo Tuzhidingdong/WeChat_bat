@@ -9073,6 +9073,110 @@ def run_full_translation_worker(
             )
             break
 
+        def _finalize_with_historical_fail_proof(
+            *,
+            review_job_data: dict[str, Any],
+            review_shard_archive: Any,
+            repaired_count: int,
+            deleted_count: int,
+            retained_count: int,
+            round_label: str,
+        ) -> dict[str, Any]:
+            nonlocal review_recovery_rounds
+            manifest["body_chunks"] = body_records
+            manifest["caption_chunks"] = caption_records
+            manifest["full_translation_sha256"] = _sha256_bytes(full_translation_path.read_bytes())
+            manifest["figure_captions_sha256"] = _sha256_bytes(captions_translation_path.read_bytes())
+            manifest["review_status"] = "FAIL"
+            manifest["review_model"] = review_job_data.get("model_id")
+            manifest["review_job_id"] = review_job_data.get("job_id")
+            manifest["review_input_signature"] = review_job_data.get("input_signature")
+            manifest["review_round"] = review_round
+            manifest["review_shard_sha256"] = review_job_data.get("shard_sha256")
+            manifest["review_report_sha256"] = review_job_data.get("output_sha256")
+            manifest["review_text_sha256"] = review_job_data.get("report_sha256")
+            manifest["review_path"] = str(review_path)
+            review_recovery_rounds += 1
+            manifest["recovery_count"] = translation_recovery_count + review_recovery_rounds
+            manifest["finalization_status"] = _TRANSLATION_FINALIZATION_STATUS
+            manifest["repair_rounds_completed"] = 3
+            manifest["post_repair_reviewer_run"] = False
+            manifest["draft_delivery_eligible"] = True
+            manifest["status"] = "finalized_after_repairs"
+            manifest["complete"] = True
+            manifest.pop("review_reaudit_required", None)
+            manifest["finalization_proof"] = {
+                "schema_version": 1,
+                "status": _TRANSLATION_FINALIZATION_STATUS,
+                "repair_rounds_completed": 3,
+                "post_repair_reviewer_run": False,
+                "draft_delivery_eligible": True,
+                "source_sha256": source_sha,
+                "caption_source_sha256": caption_source_sha,
+                "full_translation_sha256": manifest["full_translation_sha256"],
+                "figure_captions_sha256": manifest["figure_captions_sha256"],
+                "body_chunk_receipts_sha256": _translation_chunk_receipt_sha256(body_records),
+                "caption_chunk_receipts_sha256": _translation_chunk_receipt_sha256(caption_records),
+                "review": {
+                    "verdict": "FAIL",
+                    "job_id": review_job_data.get("job_id"),
+                    "model_id": review_job_data.get("model_id"),
+                    "input_signature": review_job_data.get("input_signature"),
+                    "review_round": review_job_data.get("review_round"),
+                    "report_sha256": review_job_data.get("output_sha256"),
+                    "report_text_sha256": review_job_data.get("report_sha256"),
+                    "shard_sha256": review_job_data.get("shard_sha256"),
+                    "shard_archive": review_shard_archive,
+                },
+            }
+            _atomic_write_json(manifest_path, manifest)
+            final_ok, final_error = _verify_translation_finalization(
+                manifest=manifest,
+                translation_dir=translation_dir,
+                source_text=source_text,
+                captions_source=captions_source,
+                figure_caption_inputs=figure_caption_inputs,
+                full_translation_path=full_translation_path,
+                captions_translation_path=captions_translation_path,
+                review_path=review_path,
+                review_job_path=review_job_path,
+            )
+            if not final_ok:
+                manifest["status"] = "failed"
+                manifest["complete"] = False
+                manifest["draft_delivery_eligible"] = False
+                manifest["finalization_error"] = final_error
+                _atomic_write_json(manifest_path, manifest)
+                return {
+                    "success": False,
+                    "status": "FINALIZATION_PROOF_INVALID",
+                    "error": final_error,
+                    "manifest_path": str(manifest_path),
+                }
+            print(
+                f"  [{round_label}] 已执行替换={repaired_count} 句、"
+                f"删除={deleted_count} 句、保留={retained_count} 句；"
+                "保留历史 Reviewer FAIL，凭最终哈希与分块凭据进入草稿流程。"
+            )
+            return {
+                "success": True,
+                "finalized_after_repairs": True,
+                "finalization_status": _TRANSLATION_FINALIZATION_STATUS,
+                "context_mode": manifest.get("context_mode"),
+                "session_id": manifest.get("session_id"),
+                "context_version": manifest.get("context_version"),
+                "model": review_job_data.get("model_id"),
+                "job_id": review_job_data.get("job_id"),
+                "full_translation_path": str(full_translation_path),
+                "figure_captions_path": str(captions_translation_path),
+                "manifest_path": str(manifest_path),
+                "review_path": str(review_path),
+                "body_chunks": len(body_records),
+                "caption_chunks": len(caption_records),
+                "recovery_count": translation_recovery_count + review_recovery_rounds,
+                "usage": {},
+            }
+
         if round_had_verdict_fail and review_round >= max_review_repair_rounds:
             # The third Reviewer FAIL authorizes one final bounded repair. Archive its
             # exact input shards and hand off only under a distinct, verified finalization state.
@@ -9171,94 +9275,15 @@ def run_full_translation_worker(
                 }
                 repair_count = int(_r3_res.get("repaired_count") or 0) + int(_r3_res.get("deleted_count") or 0)
                 retained_count = int(_r3_res.get("retained_count") or 0)
-                if (
-                    not _r3_res["unlocated_issues"] and not _r3_res["failed_issues"]
-                    and (repair_count > 0 or retained_count > 0) and review_round == 2
-                ):
-                    manifest["body_chunks"] = body_records
-                    manifest["caption_chunks"] = caption_records
-                    manifest["full_translation_sha256"] = _sha256_bytes(full_translation_path.read_bytes())
-                    manifest["figure_captions_sha256"] = _sha256_bytes(captions_translation_path.read_bytes())
-                    manifest["review_status"] = "FAIL"
-                    manifest["review_model"] = review_job_data.get("model_id")
-                    manifest["review_job_id"] = review_job_data.get("job_id")
-                    manifest["review_input_signature"] = review_job_data.get("input_signature")
-                    manifest["review_round"] = 2
-                    manifest["review_shard_sha256"] = review_job_data.get("shard_sha256")
-                    manifest["review_report_sha256"] = review_job_data.get("output_sha256")
-                    manifest["review_text_sha256"] = review_job_data.get("report_sha256")
-                    manifest["review_path"] = str(review_path)
-                    review_recovery_rounds += 1
-                    manifest["recovery_count"] = translation_recovery_count + review_recovery_rounds
-                    manifest["finalization_status"] = _TRANSLATION_FINALIZATION_STATUS
-                    manifest["repair_rounds_completed"] = 3
-                    manifest["post_repair_reviewer_run"] = False
-                    manifest["draft_delivery_eligible"] = True
-                    manifest["status"] = "finalized_after_repairs"
-                    manifest["complete"] = True
-                    manifest.pop("review_reaudit_required", None)
-                    manifest["finalization_proof"] = {
-                        "schema_version": 1,
-                        "status": _TRANSLATION_FINALIZATION_STATUS,
-                        "repair_rounds_completed": 3,
-                        "post_repair_reviewer_run": False,
-                        "draft_delivery_eligible": True,
-                        "source_sha256": source_sha,
-                        "caption_source_sha256": caption_source_sha,
-                        "full_translation_sha256": manifest["full_translation_sha256"],
-                        "figure_captions_sha256": manifest["figure_captions_sha256"],
-                        "body_chunk_receipts_sha256": _translation_chunk_receipt_sha256(body_records),
-                        "caption_chunk_receipts_sha256": _translation_chunk_receipt_sha256(caption_records),
-                        "review": {
-                            "verdict": "FAIL",
-                            "job_id": review_job_data.get("job_id"),
-                            "model_id": review_job_data.get("model_id"),
-                            "input_signature": review_job_data.get("input_signature"),
-                            "review_round": review_job_data.get("review_round"),
-                            "report_sha256": review_job_data.get("output_sha256"),
-                            "report_text_sha256": review_job_data.get("report_sha256"),
-                            "shard_sha256": review_job_data.get("shard_sha256"),
-                            "shard_archive": review_shard_archive,
-                        },
-                    }
-                    _atomic_write_json(manifest_path, manifest)
-                    final_ok, final_error = _verify_translation_finalization(
-                        manifest=manifest, translation_dir=translation_dir,
-                        source_text=source_text, captions_source=captions_source,
-                        figure_caption_inputs=figure_caption_inputs,
-                        full_translation_path=full_translation_path,
-                        captions_translation_path=captions_translation_path,
-                        review_path=review_path, review_job_path=review_job_path,
+                if not _r3_res["failed_issues"] and review_round == 2:
+                    return _finalize_with_historical_fail_proof(
+                        review_job_data=review_job_data,
+                        review_shard_archive=review_shard_archive,
+                        repaired_count=int(_r3_res.get("repaired_count") or 0),
+                        deleted_count=int(_r3_res.get("deleted_count") or 0),
+                        retained_count=retained_count,
+                        round_label="三轮修复定稿",
                     )
-                    if not final_ok:
-                        manifest["status"] = "failed"
-                        manifest["complete"] = False
-                        manifest["draft_delivery_eligible"] = False
-                        manifest["finalization_error"] = final_error
-                        _atomic_write_json(manifest_path, manifest)
-                        return {
-                            "success": False, "status": "FINALIZATION_PROOF_INVALID",
-                            "error": final_error, "manifest_path": str(manifest_path),
-                        }
-                    print(
-                        f"  [三轮修复定稿] 已执行替换={_r3_res['repaired_count']} 句、"
-                        f"删除={_r3_res['deleted_count']} 句；保留历史 Reviewer FAIL，凭最终哈希与分块凭据进入草稿流程。"
-                    )
-                    return {
-                        "success": True, "finalized_after_repairs": True,
-                        "finalization_status": _TRANSLATION_FINALIZATION_STATUS,
-                        "context_mode": manifest.get("context_mode"),
-                        "session_id": manifest.get("session_id"),
-                        "context_version": manifest.get("context_version"),
-                        "model": review_job_data.get("model_id"),
-                        "job_id": review_job_data.get("job_id"),
-                        "full_translation_path": str(full_translation_path),
-                        "figure_captions_path": str(captions_translation_path),
-                        "manifest_path": str(manifest_path), "review_path": str(review_path),
-                        "body_chunks": len(body_records), "caption_chunks": len(caption_records),
-                        "recovery_count": translation_recovery_count + review_recovery_rounds,
-                        "usage": {},
-                    }
                 last_error = (
                     f"Round 3 repair incomplete: unlocated={len(_r3_res['unlocated_issues'])}, "
                     f"failed={len(_r3_res['failed_issues'])}, modified_chunks={len(_r3_res.get('modified_chunks') or [])}, "
@@ -9292,6 +9317,7 @@ def run_full_translation_worker(
                 review_report=round_fail_report,
                 expected_review_signature=review_input_signature,
                 expected_review_round=review_round,
+                allow_retain_on_repair_failure=True,
             )
             print(
                 f"  [逐句修复] 第 {review_round + 1} 轮: 替换={_sent_res['repaired_count']} 句, "
@@ -9380,7 +9406,21 @@ def run_full_translation_worker(
                 )
                 print(f"  [翻译审核闭环] 第 {review_round + 1} 轮为读取截断，准备使用分片重启审核...")
                 continue
-            break
+            review_job_data = json.loads(review_job_path.read_text(encoding="utf-8"))
+            try:
+                review_shard_archive = _archive_translation_review_shards(
+                    translation_dir, review_shard_sha256, review_round
+                )
+            except Exception:
+                review_shard_archive = None
+            return _finalize_with_historical_fail_proof(
+                review_job_data=review_job_data,
+                review_shard_archive=review_shard_archive,
+                repaired_count=int((_sent_res or {}).get("repaired_count") or 0),
+                deleted_count=int((_sent_res or {}).get("deleted_count") or 0),
+                retained_count=int((_sent_res or {}).get("retained_count") or 0),
+                round_label=f"第{review_round + 1}轮降级定稿",
+            )
 
         review_recovery_rounds += 1
         print(
