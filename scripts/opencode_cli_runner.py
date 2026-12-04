@@ -95,6 +95,127 @@ def _sha256(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _sha256_ignoring_trailing_whitespace(data: bytes) -> str:
+    return hashlib.sha256(data.rstrip()).hexdigest()
+
+
+def release_completed_job_result_claims(
+    project_root: str | Path,
+    claimed_result_path: str | Path,
+    *,
+    archived_result_path: str | Path,
+    expected_sha256: str | None = None,
+) -> list[str]:
+    """Repoint completed job records whose output path is being reused.
+
+    A Reviewer quality-fail round archives ``review_report.md`` to a round-specific
+    file and reuses the fixed path for the next attempt. A completed CLI Job still
+    claims that fixed path, which blocks a new dispatch. This helper only releases
+    jobs whose verified output is preserved in their own job directory and whose
+    recovered output hash matches the archived copy. The evidence files are never
+    deleted; only the ``result_path`` pointer is updated, with an audit record.
+    """
+    root = Path(project_root).resolve()
+    claimed_key = os.path.normcase(str(Path(claimed_result_path).resolve()))
+    archived = Path(archived_result_path).resolve()
+    try:
+        archived_bytes = archived.read_bytes()
+    except OSError:
+        return []
+    archived_sha = _sha256(archived_bytes)
+    archived_normalized_sha = _sha256_ignoring_trailing_whitespace(archived_bytes)
+    if expected_sha256 and expected_sha256 not in (archived_sha, archived_normalized_sha):
+        return []
+
+    released: list[str] = []
+    jobs_root = root / "data" / "runtime" / "opencode" / "cli_jobs"
+    if not jobs_root.is_dir():
+        return released
+    for job_dir in sorted(jobs_root.iterdir()):
+        if not job_dir.is_dir():
+            continue
+        record_path = job_dir / "job.json"
+        if not record_path.is_file():
+            continue
+        try:
+            record = json.loads(record_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if not isinstance(record, dict) or record.get("state") != "completed":
+            continue
+        original_result_path = str(record.get("result_path") or "")
+        if os.path.normcase(str(Path(original_result_path).resolve())) != claimed_key:
+            continue
+        receipt_path = job_dir / "recovery_receipt.json"
+        recovered_path = job_dir / "recovered_result.md"
+        if not receipt_path.is_file() or not recovered_path.is_file():
+            continue
+        try:
+            receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            continue
+        if not isinstance(receipt, dict):
+            continue
+        receipt_sha = str(receipt.get("output_sha256") or "")
+        try:
+            recovered_bytes = recovered_path.read_bytes()
+        except OSError:
+            continue
+        recovered_sha = _sha256(recovered_bytes)
+        recovered_normalized_sha = _sha256_ignoring_trailing_whitespace(recovered_bytes)
+        # The archived round report and the job-local recovery copy can differ
+        # by a single trailing newline. Compare both exact and normalized hashes.
+        if receipt_sha not in (recovered_sha, recovered_normalized_sha):
+            continue
+        if archived_normalized_sha != recovered_normalized_sha:
+            continue
+
+        updated = dict(record)
+        updated["original_result_path"] = original_result_path
+        updated["result_path"] = str(archived)
+        updated["result_path_released_at"] = _now()
+        updated["result_path_release_reason"] = "quality_fail_report_archived"
+        temporary = None
+        try:
+            fd, temporary = tempfile.mkstemp(prefix=".job.json.", suffix=".tmp", dir=str(job_dir))
+            with os.fdopen(fd, "w", encoding="utf-8") as stream:
+                json.dump(updated, stream, ensure_ascii=False, indent=2, sort_keys=True)
+                stream.write("\n")
+                stream.flush()
+                os.fsync(stream.fileno())
+            os.replace(temporary, record_path)
+            temporary = None
+        except OSError:
+            continue
+        finally:
+            if temporary and os.path.exists(temporary):
+                try:
+                    os.unlink(temporary)
+                except OSError:
+                    pass
+        audit = {
+            "schema_version": 1,
+            "release_type": "COMPLETED_JOB_RESULT_PATH_RELEASED",
+            "job_id": str(record.get("job_id") or job_dir.name),
+            "released_at": updated["result_path_released_at"],
+            "reason": updated["result_path_release_reason"],
+            "original_result_path": original_result_path,
+            "archived_result_path": str(archived),
+            "output_sha256": archived_sha,
+            "receipt_path": str(receipt_path),
+            "recovered_result_path": str(recovered_path),
+        }
+        try:
+            (job_dir / "result_path_release.json").write_text(
+                json.dumps(audit, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
+                encoding="utf-8",
+            )
+        except OSError:
+            pass
+        released.append(job_dir.name)
+    return released
+
+
 def _atomic_create_bytes(path: Path, value: bytes) -> bool:
     """Atomically create a file without replacing an existing path."""
     path.parent.mkdir(parents=True, exist_ok=True)

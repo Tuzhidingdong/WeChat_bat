@@ -87,6 +87,22 @@ def _refresh_candidate_for_dispatch(
 
 
 
+def _authorization_context_equivalent(left: Any, right: Any) -> bool:
+    """Compare two authorization snapshots, ignoring only the catalog fetch timestamp.
+
+    A CLI Job is submitted with the catalog snapshot refreshed at submission time
+    while a saved translation checkpoint can still carry the pre-refresh snapshot
+    timestamp. That timestamp is metadata, not an authorization decision; every
+    other field (allowed ids, pricing class, policy fingerprint, hashes, etc.)
+    must still match exactly before a job may be resumed.
+    """
+    if not isinstance(left, dict) or not isinstance(right, dict):
+        return False
+    left_norm = {key: value for key, value in left.items() if key != "catalog_fetched_at"}
+    right_norm = {key: value for key, value in right.items() if key != "catalog_fetched_at"}
+    return left_norm == right_norm
+
+
 def _load_existing_cli_worker_identity(
     project_root: str,
     job_id: str,
@@ -3914,6 +3930,10 @@ def _execute_translation_attempt(
                 if value is None:
                     continue
                 current_value = running_record.get(key)
+                if key == "authorization_context" and _authorization_context_equivalent(current_value, value):
+                    # Only the catalog fetch timestamp differs; authorization is equivalent.
+                    running_record[key] = value
+                    continue
                 if current_value not in (None, "", value):
                     raise RuntimeError(
                         f"Translator checkpoint {chunk_id} conflicts with CLI Job {job_id} field {key}."
@@ -10684,6 +10704,21 @@ def render_review_markdown(review_data: dict) -> str:
     return "\n".join(lines).strip() + "\n"
 
 
+def _reviewer_reattach_signature(active_job: dict, resume_signature: str | None) -> str | None:
+    """Signature to use when reattaching to a still-running Reviewer job.
+
+    An output-retry counter bump changes the caller's resume signature even
+    though the article inputs are unchanged. The job checkpoint lives in this
+    run directory, so reattaching to its own signature is safe and avoids a
+    duplicate dispatch. A completed job with a different signature must still
+    be reconciled explicitly instead of being reused.
+    """
+    saved_signature = str(active_job.get("input_signature") or "")
+    if active_job.get("state") in {"starting", "running", "outcome_unknown"} and saved_signature:
+        return saved_signature
+    return None
+
+
 def run_free_reviewer_worker(
     project_root: str,
     run_dir: Path,
@@ -10726,7 +10761,13 @@ def run_free_reviewer_worker(
         active_job = None
     if active_job:
         if active_job.get("input_signature") != resume_signature:
-            raise RuntimeError("An in-flight Reviewer job belongs to different article inputs; reconcile it before retrying.")
+            reattach_signature = _reviewer_reattach_signature(active_job, resume_signature)
+            if reattach_signature is None:
+                raise RuntimeError("An in-flight Reviewer job belongs to different article inputs; reconcile it before retrying.")
+            # Same run directory and still in flight: the caller only bumped an
+            # output-retry counter. Reattach to this exact job with its own
+            # signature instead of raising or dispatching a duplicate.
+            resume_signature = reattach_signature
         if active_job and not active_job.get("job_id"):
             raise RuntimeError("Reviewer dispatch outcome is unknown because its in-flight job record has no job_id.")
         active_model_id = str(active_job.get("model_id") or "")
@@ -10915,7 +10956,7 @@ Rules:
             writer_tracker = _WorkerActivityTracker(
                 project_root=project_root,
                 job_id=str(job_id),
-                artifact_path=attempt_output_file,
+                artifact_path=report_file,
                 max_wall_seconds=float(os.environ.get("WECHAT_WORKER_MAX_WALL_SECONDS", str(max(int(timeout_seconds or 600), 900))) or 900),
             )
             while time.monotonic() < deadline:
@@ -11821,6 +11862,16 @@ def orchestrate_editor_review(
             # status == REVIEW_QUALITY_FAIL
             fail_report_path = target_dir / f"review_report.round{writer_repair_retries + 1}.fail.md"
             _atomic_write_text(fail_report_path, report_text)
+            # The completed Reviewer job still claims the fixed report path;
+            # release that claim to the archived round copy so the repaired
+            # article can get a fresh Reviewer job without overwriting evidence.
+            released_result_claims = core.release_completed_job_result_claims(
+                project_root, review_report,
+                archived_result_path=fail_report_path,
+                expected_sha256=raw_report_sha,
+            )
+            if released_result_claims:
+                print(f"  [Reviewer 路径释放] 已归档并释放 {len(released_result_claims)} 个已完成 Reviewer job 的报告路径占用。")
             for idx in range(1, len(bundle_plan) + 1):
                 if idx in slot_issues:
                     review_state["slots"][str(idx)] = {
