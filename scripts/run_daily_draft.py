@@ -211,12 +211,33 @@ def run_daily_pipeline(
 
     bundle_plan[0]["paper_dir"] = str(paper_dir)
     bundle_plan[0]["doi"] = doi
+    dedup_ignore = update_appmsgid if update_appmsgid else None
+    ledger_data = load_ledger(account_name)
+    recent_titles = [
+        str(entry.get("title") or "").strip()
+        for entry in (ledger_data.get("articles") or [])[-30:]
+        if isinstance(entry, dict) and str(entry.get("title") or "").strip()
+    ]
     for item in bundle_plan:
         item.setdefault(
             "topic_name",
             str(item.get("pillar_name") or "Research topic") + " — " + str(item.get("domain_tag") or ""),
         )
         item.setdefault("slot_type", item.get("type", "secondary"))
+        pre_check_art = {
+            "title": str(item.get("topic_name") or ""),
+            "source_title": str(paper_meta.get("title") or "") if item.get("slot") == 1 else str(item.get("topic_name") or ""),
+            "doi": doi if item.get("slot") == 1 else "",
+            "md_body": "",
+        }
+        is_dup, dup_reason = check_duplicate(pre_check_art, account_name, ignore_appmsgid=dedup_ignore)
+        if is_dup:
+            raise AssertionError(
+                f"[STEP 1 TOPIC DEDUP REJECTION] Slot {item.get('slot')} '{item.get('topic_name')}' "
+                f"conflicts with history before writing:\n{dup_reason}"
+            )
+        if recent_titles:
+            item["avoid_titles"] = recent_titles
 
     # -------------------------------------------------------------------------
     # Step 3: Standardized Cover Generation & Immutable Naming CDN Upload
@@ -386,22 +407,10 @@ def run_daily_pipeline(
         })
 
     # -------------------------------------------------------------------------
-    # Step 5: Triple Deduplication Barrier (Zero Reuse Verification)
+    # Step 5: Multi-Article Ingestion into WeChat Draft Box
+    # (Post-writing dedup gates removed; uniqueness is enforced at Step 1 topic selection.)
     # -------------------------------------------------------------------------
-    print("\n[Pipeline Step 5/6] Enforcing Triple Deduplication Barrier...")
-    for art in articles_data:
-        dedup_ignore = update_appmsgid if update_appmsgid else None
-        is_dup, dup_reason = check_duplicate(art, account_name, ignore_appmsgid=dedup_ignore)
-        if is_dup:
-            raise AssertionError(
-                f"[STEP 5 DEDUP GATE REJECTION] Slot {art['slot']} '{art['title']}' failed zero-reuse check:\n{dup_reason}"
-            )
-        print(f"  [Dedup PASS] Slot {art['slot']}: '{art['title'][:36]}...' -> 0% collision with history ledger.")
-
-    # -------------------------------------------------------------------------
-    # Step 6: Multi-Article Ingestion into WeChat Draft Box
-    # -------------------------------------------------------------------------
-    print(f"\n[Pipeline Step 6/6] Ingesting 4-article bundle into WeChat Draft Box ({account_name})...")
+    print(f"\n[Pipeline Step 5/5] Ingesting 4-article bundle into WeChat Draft Box ({account_name})...")
     res = build_multi_article_draft(account_name, articles_data, update_appmsgid=update_appmsgid)
 
     summary_out = {

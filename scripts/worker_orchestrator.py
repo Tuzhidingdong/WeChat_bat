@@ -267,6 +267,15 @@ def run_free_writer_worker(
             f"\"\"\"\n{full_text_content}\n\"\"\"\n"
         )
 
+    avoid_titles = [str(t).strip() for t in (slot_info.get("avoid_titles") or []) if str(t).strip()]
+    avoid_titles_block = ""
+    if avoid_titles:
+        avoid_lines = "\n".join(f"- {t}" for t in avoid_titles[-20:])
+        avoid_titles_block = (
+            "\nRECENT PUBLISHED/DRAFT TITLES TO AVOID (DO NOT REPEAT OR PARAPHRASE THESE ANGLES/TITLES):\n"
+            f"{avoid_lines}\n"
+        )
+
     prompt = f"""[ROLE: WRITER] [FILE-DROP MANDATE]
 ZERO-SHELL INVARIANT:
 You are strictly PROHIBITED from running any bash, shell, terminal, or system commands (such as cat, ls, python, etc.). All background information is provided above. You only need to author the article and save the deliverable using write_file.
@@ -279,7 +288,7 @@ Domain: {micro_tags.get('domain', '')}
 Angle: {micro_tags.get('angle', '')}
 Headline Syntax: {micro_tags.get('headline_syntax', '')}
 Sentiment: {micro_tags.get('sentiment_archetype', '')}
-{stage2_grounding_block}
+{avoid_titles_block}{stage2_grounding_block}
 Write a comprehensive, professional Chinese WeChat article in Markdown format.
 CRITICAL WORD COUNT INVARIANT:
 - This is a {slot_type.upper()} article.

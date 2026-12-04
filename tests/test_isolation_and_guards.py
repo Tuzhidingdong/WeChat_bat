@@ -379,3 +379,87 @@ def test_prepare_literature_article_blocks_cover_url_in_body(tmp_path: Path):
             idx=0,
             all_cover_urls={"https://mmbiz.qpic.cn/cover1", "https://mmbiz.qpic.cn/cover4"},
         )
+
+
+def test_build_multi_article_draft_offline_e2e_and_no_post_write_dedup(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    import contextlib
+    from scripts import multi_draft_builder
+
+    # Verify post-writing check_duplicate is completely removed from multi_draft_builder
+    builder_src = Path(multi_draft_builder.__file__).read_text(encoding="utf-8")
+    assert "check_duplicate" not in builder_src
+
+    bundle = {
+        "figures": [
+            {"fig_id": 1, "subpanels_detected": [], "full_caption": "Fig. 1 | A"},
+            {"fig_id": 2, "subpanels_detected": [], "full_caption": "Fig. 2 | B"},
+        ]
+    }
+    bp = tmp_path / "bundle.json"
+    bp.write_text(json.dumps(bundle), encoding="utf-8")
+
+    class _FakePage:
+        url = "https://mp.weixin.qq.com/cgi-bin/home?t=home/index&token=123456"
+
+        def goto(self, *_args, **_kwargs):
+            return None
+
+        def wait_for_timeout(self, *_args, **_kwargs):
+            return None
+
+        def evaluate(self, script, *_args, **_kwargs):
+            if "operate_appmsg" in str(script):
+                return {"base_resp": {"ret": 0}, "appMsgId": "999888"}
+            return ["card1"]
+
+        def screenshot(self, path, **_kwargs):
+            Path(path).write_bytes(b"PNG")
+
+    class _FakeContext:
+        pages = [_FakePage()]
+
+        def new_page(self):
+            return self.pages[0]
+
+        def close(self):
+            return None
+
+    class _FakePlaywright:
+        chromium = type("_Chr", (), {"launch_persistent_context": lambda *_a, **_kw: _FakeContext()})()
+
+    (tmp_path / "config").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "config" / "accounts.json").write_text(
+        json.dumps({"accounts": {"guoke_lowcarbon": {"display_name": "Guoke Test", "profile_dir": str(tmp_path / "profile")}}}),
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(multi_draft_builder, "sync_playwright", lambda: contextlib.nullcontext(_FakePlaywright()))
+    monkeypatch.setattr(multi_draft_builder, "ensure_publication_footer", lambda html, _acc, _pid: (html + "<p>footer</p>", {}))
+    recorded = []
+    monkeypatch.setattr(multi_draft_builder, "record_draft_batch", lambda acc, arts, aid: recorded.append((acc, len(arts), aid)))
+
+    articles = [
+        {
+            "slot": 1,
+            "title": "主篇测试",
+            "pillar_id": "literature_manuscript",
+            "bundle_path": str(bp),
+            "md_body": "# 主篇测试\n\n> 摘要\n\n![图 1 ｜ A](https://mmbiz.qpic.cn/fig1)\n\n![图 2 ｜ B](https://mmbiz.qpic.cn/fig2)\n",
+            "figures_cdn_map": {1: "https://mmbiz.qpic.cn/fig1", 2: "https://mmbiz.qpic.cn/fig2"},
+            "html_body": '<p><img src="https://mmbiz.qpic.cn/fig1" /><img src="https://mmbiz.qpic.cn/fig2" /></p>',
+            "file_id": "cov1",
+            "cdn_url": "https://mmbiz.qpic.cn/cover1",
+        },
+        {
+            "slot": 2,
+            "title": "次篇测试",
+            "pillar_id": "scientific_agents",
+            "html_body": "<p>次篇正文</p>",
+            "file_id": "cov2",
+            "cdn_url": "https://mmbiz.qpic.cn/cover2",
+        },
+    ]
+
+    res = multi_draft_builder.build_multi_article_draft("guoke_lowcarbon", articles)
+    assert res["appmsgid"] == "999888"
+    assert recorded == [("guoke_lowcarbon", 2, "999888")]

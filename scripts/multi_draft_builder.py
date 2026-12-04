@@ -10,7 +10,7 @@ import json
 import re
 from pathlib import Path
 from playwright.sync_api import sync_playwright
-from scripts.dedup_checker import check_duplicate, record_draft_batch
+from scripts.dedup_checker import record_draft_batch
 from scripts.collections import ensure_publication_footer
 from scripts.literature_typesetter import (
     auto_repair_and_verify_grounding,
@@ -238,13 +238,6 @@ def build_multi_article_draft(account_name: str, articles: list[dict], update_ap
                     "the publisher will not guess a category."
                 )
             content_html, _ = ensure_publication_footer(art_content, account_name, pillar_id)
-            art_for_dedup = {**art, "html_body": content_html}
-            dedup_ignore_id = None if art.get("strict_zero_reuse", False) else update_appmsgid
-            is_dup, dup_reason = check_duplicate(art_for_dedup, account_name, ignore_appmsgid=dedup_ignore_id)
-            if is_dup:
-                raise AssertionError(
-                    f"[DUPLICATE / HISTORICAL DATA REUSE VIOLATION] Slot {idx+1} '{art_title}' rejected by deduplication engine:\n{dup_reason}"
-                )
 
             prepared_articles.append({
                 "title": art.get("title", f"文章 {idx+1}"),
