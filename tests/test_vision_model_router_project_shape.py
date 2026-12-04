@@ -141,8 +141,8 @@ class RouterProjectShapeTests(unittest.TestCase):
         ranked = rank_models(
             [
                 _project_model("opencode-go", "beam-contributor"),
+                _project_model("nvidia", "mistralai/mistral-large-4-1t-a52b"),
                 _project_model("nvidia", "stepfun-ai/step-5-preview"),
-                _project_model("nvidia", "nvidia/nemotron-3-ultra-550b-a55b"),
             ],
             role="translator",
             policy=policy,
@@ -150,8 +150,8 @@ class RouterProjectShapeTests(unittest.TestCase):
         self.assertEqual(
             [item["model_id"] for item in ranked],
             [
-                "nvidia/nvidia/nemotron-3-ultra-550b-a55b",
                 "nvidia/stepfun-ai/step-5-preview",
+                "nvidia/mistralai/mistral-large-4-1t-a52b",
                 "opencode-go/beam-contributor",
             ],
         )
@@ -159,6 +159,7 @@ class RouterProjectShapeTests(unittest.TestCase):
             preferred = role_cfg.get("preferred_model_ids") or []
             self.assertNotIn("nvidia/moonshotai/kimi-k3.1-pro", preferred)
             self.assertNotIn("nvidia/z-ai/glm-5.3-flash", preferred)
+            self.assertNotIn("nvidia/nvidia/nemotron-3-ultra-550b-a55b", preferred)
 
     def test_nvidia_provider_bypasses_global_rpm_throttle(self):
         from unittest.mock import patch
@@ -176,10 +177,62 @@ class RouterProjectShapeTests(unittest.TestCase):
                         payload_chars=3000,
                         force=True,
                         cross_process=False,
-                        model_id="nvidia/nvidia/nemotron-3-ultra-550b-a55b",
+                        model_id="nvidia/stepfun-ai/step-5-preview",
                         role="translator",
                     )
                     self.assertEqual(slept, 0.0)
+
+    def test_terminal_event_error_detects_region_403_hang(self):
+        from scripts.opencode_cli_runner import _terminal_event_error
+
+        err = _terminal_event_error([
+            {"type": "step_start"},
+            {
+                "type": "error",
+                "error": {
+                    "type": "provider.auth",
+                    "status": 403,
+                    "data": {"message": 'RegionError: "This model is not available in your country"'},
+                },
+            },
+        ])
+        self.assertIsNotNone(err)
+        self.assertIn("RegionError", err)
+
+    def test_worker_activity_tracker_respects_progress_and_detects_idle_stall(self):
+        import tempfile
+        from pathlib import Path
+        from scripts.worker_orchestrator import _WorkerActivityTracker
+
+        with tempfile.TemporaryDirectory() as tmp:
+            job_id = "cli-test-stall-1"
+            events_path = Path(tmp) / "data" / "runtime" / "opencode" / "cli_jobs" / job_id / "events.jsonl"
+            events_path.parent.mkdir(parents=True, exist_ok=True)
+            artifact_path = Path(tmp) / "out.md"
+
+            tracker = _WorkerActivityTracker(
+                project_root=tmp,
+                job_id=job_id,
+                artifact_path=artifact_path,
+                first_event_stall_seconds=180.0,
+                idle_stall_seconds=240.0,
+                max_wall_seconds=900.0,
+            )
+            t0 = tracker.started_mono
+            self.assertIsNone(tracker.check_stall(now=t0 + 100.0))
+
+            # Writing an event resets inactivity even past 180s first-event window.
+            events_path.write_text('{"type":"step_start"}\n', encoding="utf-8")
+            self.assertIsNone(tracker.check_stall(now=t0 + 170.0))
+
+            # Another event 200s later keeps it alive (healthy slow worker).
+            events_path.write_text('{"type":"step_start"}\n{"type":"text","text":"ok"}\n', encoding="utf-8")
+            self.assertIsNone(tracker.check_stall(now=t0 + 370.0))
+
+            # Complete silence for 250s after last activity triggers idle stall.
+            stalled = tracker.check_stall(now=t0 + 620.0)
+            self.assertIsNotNone(stalled)
+            self.assertIn("WORKER_STALLED_IDLE", stalled)
 
 
 if __name__ == "__main__":

@@ -802,6 +802,45 @@ def _long_rate_limit_retry_error(
     return None
 
 
+def _terminal_event_error(events: list[dict[str, Any]]) -> str | None:
+    """Detect non-retryable terminal error events emitted when OpenCode CLI hangs after failure."""
+    if not events:
+        return None
+    last_event = events[-1]
+    if last_event.get("type") != "error":
+        return None
+    error = last_event.get("error")
+    if isinstance(error, dict):
+        error_type = str(error.get("type") or "").lower()
+        data = error.get("data") if isinstance(error.get("data"), dict) else {}
+        status = error.get("status") or data.get("statusCode") or data.get("status")
+        msg = str(data.get("message") or error.get("message") or error_type or "").strip()
+        low = f"{error_type} {msg}".lower()
+        is_fatal = (
+            error_type in {"provider.auth", "provider.not_found", "provider.bad_request"}
+            or status in {401, 403, 404}
+            or any(
+                marker in low
+                for marker in (
+                    "regionerror",
+                    "not available in your country",
+                    "not found",
+                    "unauthorized",
+                    "forbidden",
+                    "invalid api key",
+                    "authentication",
+                )
+            )
+        )
+        if is_fatal:
+            return _redact(msg or f"Fatal provider error ({error_type or status})")[:1200]
+    elif isinstance(error, str) and error.strip():
+        low = error.lower()
+        if any(marker in low for marker in ("regionerror", "not available in your country", "403", "401", "404")):
+            return _redact(error.strip())[:1200]
+    return None
+
+
 def _event_error(events: list[dict[str, Any]]) -> str | None:
     for event in reversed(events):
         if event.get("type") != "error":
@@ -2487,7 +2526,7 @@ class OpenCodeCLIClient:
             if session_id and session_id != record.get("session_id"):
                 record["session_id"] = session_id
                 _atomic_json(paths["record"], record)
-            rate_limit_err = _long_rate_limit_retry_error(events)
+            rate_limit_err = _long_rate_limit_retry_error(events) or _terminal_event_error(events)
             if rate_limit_err:
                 self._terminate_verified_pid(int(process.pid), process=process, job_id=job_id)
                 record.update({
@@ -2535,7 +2574,7 @@ class OpenCodeCLIClient:
                 if session_id and session_id != record.get("session_id"):
                     record["session_id"] = session_id
                     _atomic_json(paths["record"], record)
-                rate_limit_err = _long_rate_limit_retry_error(events)
+                rate_limit_err = _long_rate_limit_retry_error(events) or _terminal_event_error(events)
                 if rate_limit_err:
                     self._terminate_verified_pid(recorded_pid, process=None, job_id=job_id)
                     record.update({

@@ -588,6 +588,92 @@ def _classify_worker_error(
     }
 
 
+class _WorkerActivityTracker:
+    """Track OpenCode CLI event/artifact progress so healthy slow workers are never killed prematurely."""
+
+    def __init__(
+        self,
+        *,
+        project_root: str,
+        job_id: str,
+        artifact_path: Path,
+        first_event_stall_seconds: float | None = None,
+        idle_stall_seconds: float | None = None,
+        max_wall_seconds: float | None = None,
+    ) -> None:
+        now = time.monotonic()
+        self.started_mono = now
+        self.last_activity_mono = now
+        self.has_events = False
+        self._last_sig: tuple[tuple[int, int], ...] | None = None
+        self._events_path = (
+            Path(project_root) / "data" / "runtime" / "opencode" / "cli_jobs" / str(job_id) / "events.jsonl"
+        )
+        staging_path = artifact_path.with_name(f".{artifact_path.name}.staging")
+        self._watch_paths = (self._events_path, artifact_path, staging_path)
+        self.first_event_stall_seconds = (
+            first_event_stall_seconds
+            if first_event_stall_seconds is not None
+            else float(os.environ.get("WECHAT_WORKER_FIRST_EVENT_STALL_SECONDS", "180") or 180)
+        )
+        self.idle_stall_seconds = (
+            idle_stall_seconds
+            if idle_stall_seconds is not None
+            else float(os.environ.get("WECHAT_WORKER_IDLE_STALL_SECONDS", "240") or 240)
+        )
+        self.max_wall_seconds = (
+            max_wall_seconds
+            if max_wall_seconds is not None
+            else float(os.environ.get("WECHAT_WORKER_MAX_WALL_SECONDS", "900") or 900)
+        )
+
+    def check_stall(self, *, now: float | None = None) -> str | None:
+        cur = time.monotonic() if now is None else now
+        sig_items: list[tuple[int, int]] = []
+        events_size = 0
+        for idx, path in enumerate(self._watch_paths):
+            try:
+                st = path.stat()
+                size = int(st.st_size)
+                mtime_ns = int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9)))
+            except OSError:
+                size = -1
+                mtime_ns = -1
+            if idx == 0 and size > 0:
+                events_size = size
+            sig_items.append((size, mtime_ns))
+        sig = tuple(sig_items)
+        if events_size > 0:
+            self.has_events = True
+        if self._last_sig is None:
+            self._last_sig = sig
+            if events_size > 0:
+                self.last_activity_mono = cur
+        elif sig != self._last_sig:
+            self._last_sig = sig
+            self.last_activity_mono = cur
+
+        idle_for = cur - self.last_activity_mono
+        total_for = cur - self.started_mono
+        if not self.has_events and self.first_event_stall_seconds > 0 and idle_for >= self.first_event_stall_seconds:
+            return f"WORKER_STALLED_NO_FIRST_EVENT ({int(idle_for)}s without events.jsonl output)"
+        if self.has_events and self.idle_stall_seconds > 0 and idle_for >= self.idle_stall_seconds:
+            return f"WORKER_STALLED_IDLE ({int(idle_for)}s without event or artifact progress)"
+        if self.max_wall_seconds > 0 and total_for >= self.max_wall_seconds:
+            return f"WORKER_MAX_WALL_TIMEOUT ({int(total_for)}s exceeded max wall budget)"
+        return None
+
+
+def _cancel_stalled_worker(project_root: str, job_id: str, reason: str) -> None:
+    print(f"  [Worker 超时熔断] job={job_id}: {reason}，正在终止卡死进程并切换下一模型...")
+    cancel_fn = getattr(core.CLIENT, "cancel_worker", None)
+    if callable(cancel_fn):
+        try:
+            cancel_fn(job_id=job_id, raw_root=project_root)
+        except Exception as exc:
+            print(f"  [Worker 超时熔断] cancel_worker({job_id}) 异常（继续降级）: {exc}")
+
+
 def _is_model_temporarily_unavailable(model_id: str) -> tuple[bool, float, str]:
     """Check whether a model is currently marked temporarily unavailable."""
     with _WORKER_DISPATCH_LOCK:
@@ -3895,6 +3981,12 @@ def _execute_translation_attempt(
         terminal: dict[str, Any] = {}
         retry_delay = 1.0
         poll_slice = max(2, min(int(timeout_seconds or 30), 30))
+        activity_tracker = _WorkerActivityTracker(
+            project_root=project_root,
+            job_id=str(job_id),
+            artifact_path=output_path,
+            max_wall_seconds=float(os.environ.get("WECHAT_WORKER_MAX_WALL_SECONDS", str(max(int(timeout_seconds or 600), 900))) or 900),
+        )
         while True:
             try:
                 wait_result = core.CLIENT.wait_result(
@@ -3959,6 +4051,12 @@ def _execute_translation_attempt(
             if artifact_ok:
                 break
             if state == "outcome_unknown":
+                break
+            stall_reason = activity_tracker.check_stall()
+            if stall_reason:
+                _cancel_stalled_worker(project_root, str(job_id), stall_reason)
+                state = "failed"
+                terminal = {"state": "failed", "error": stall_reason}
                 break
 
         if job_id and state not in ("completed", "failed", "interrupted"):
@@ -10093,6 +10191,12 @@ Do not use shell commands or write files."""
             st = None
             artifact_receipt = None
             retry_delay = 1.0
+            writer_tracker = _WorkerActivityTracker(
+                project_root=project_root,
+                job_id=str(job_id),
+                artifact_path=attempt_output_file,
+                max_wall_seconds=float(os.environ.get("WECHAT_WORKER_MAX_WALL_SECONDS", str(max(int(timeout_seconds or 600), 900))) or 900),
+            )
             while time.monotonic() < deadline:
                 remaining = max(1, int(deadline - time.monotonic()))
                 chunk_wait = min(remaining, 45)
@@ -10144,6 +10248,12 @@ Do not use shell commands or write files."""
                 if artifact_receipt and file_ok:
                     break
                 if st == "outcome_unknown":
+                    break
+                stall_reason = writer_tracker.check_stall()
+                if stall_reason:
+                    _cancel_stalled_worker(project_root, str(job_id), stall_reason)
+                    st = "failed"
+                    term_res = {"state": "failed", "error": stall_reason}
                     break
 
             file_text = attempt_output_file.read_text(encoding="utf-8", errors="ignore") if attempt_output_file.exists() else ""
@@ -10797,6 +10907,12 @@ Rules:
             term_res = {}
             st = None
             retry_delay = 1.0
+            writer_tracker = _WorkerActivityTracker(
+                project_root=project_root,
+                job_id=str(job_id),
+                artifact_path=attempt_output_file,
+                max_wall_seconds=float(os.environ.get("WECHAT_WORKER_MAX_WALL_SECONDS", str(max(int(timeout_seconds or 600), 900))) or 900),
+            )
             while time.monotonic() < deadline:
                 remaining = max(1, int(deadline - time.monotonic()))
                 chunk_wait = min(remaining, 45)
