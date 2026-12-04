@@ -141,8 +141,8 @@ class RouterProjectShapeTests(unittest.TestCase):
         ranked = rank_models(
             [
                 _project_model("opencode-go", "beam-contributor"),
-                _project_model("nvidia", "moonshotai/kimi-k3.1-pro"),
-                _project_model("nvidia", "minimaxai/minimax-m3.1-flash"),
+                _project_model("nvidia", "stepfun-ai/step-5-preview"),
+                _project_model("nvidia", "nvidia/nemotron-3-ultra-550b-a55b"),
             ],
             role="translator",
             policy=policy,
@@ -150,11 +150,15 @@ class RouterProjectShapeTests(unittest.TestCase):
         self.assertEqual(
             [item["model_id"] for item in ranked],
             [
-                "nvidia/moonshotai/kimi-k3.1-pro",
-                "nvidia/minimaxai/minimax-m3.1-flash",
+                "nvidia/nvidia/nemotron-3-ultra-550b-a55b",
+                "nvidia/stepfun-ai/step-5-preview",
                 "opencode-go/beam-contributor",
             ],
         )
+        for role_cfg in (policy.get("roles") or {}).values():
+            preferred = role_cfg.get("preferred_model_ids") or []
+            self.assertNotIn("nvidia/moonshotai/kimi-k3.1-pro", preferred)
+            self.assertNotIn("nvidia/z-ai/glm-5.3-flash", preferred)
 
     def test_nvidia_provider_bypasses_global_rpm_throttle(self):
         from unittest.mock import patch
@@ -172,7 +176,7 @@ class RouterProjectShapeTests(unittest.TestCase):
                         payload_chars=3000,
                         force=True,
                         cross_process=False,
-                        model_id="nvidia/moonshotai/kimi-k3.1-pro",
+                        model_id="nvidia/nvidia/nemotron-3-ultra-550b-a55b",
                         role="translator",
                     )
                     self.assertEqual(slept, 0.0)
