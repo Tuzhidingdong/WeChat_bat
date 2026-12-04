@@ -77,6 +77,35 @@ def test_opencode_bridge_lock_mutual_exclusion_and_timeout(tmp_path: Path):
         assert lock_file.exists()
 
 
+def test_worker_orchestrator_no_hardcoded_models_and_dynamic_free_discovery(monkeypatch: pytest.MonkeyPatch, tmp_path: Path):
+    source = Path(worker_orchestrator.__file__).read_text(encoding="utf-8")
+    assert "FREE_MODELS" not in source
+    assert "beam-free" not in source
+    assert "longcat-2.5-free" not in source
+
+    catalog = [
+        {"providerID": "opencode", "id": "free-alpha", "status": "active", "cost": {"input": 0, "output": 0, "cache": {"read": 0, "write": 0}}},
+        {"providerID": "opencode", "id": "paid-beta", "status": "active", "cost": {"input": 1.5, "output": 2.0, "cache": {"read": 0, "write": 0}}},
+        {"providerID": "opencode", "id": "unknown-cost", "status": "active"},
+        {"providerID": "opencode", "id": "disabled-free", "status": "disabled", "cost": {"input": 0, "output": 0, "cache": {"read": 0, "write": 0}}},
+        {"providerID": "opencode", "id": "free-gamma", "status": "active", "cost": {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0}},
+    ]
+    assert worker_orchestrator._extract_free_model_ids_from_catalog(catalog) == [
+        "opencode/free-alpha",
+        "opencode/free-gamma",
+    ]
+
+    monkeypatch.setattr(worker_orchestrator, "discover_free_models", lambda *_args, **_kwargs: ["opencode/free-alpha", "opencode/free-gamma"])
+    assert worker_orchestrator._build_free_cascade_chain(tmp_path) == [
+        "opencode/free-alpha",
+        "opencode/free-gamma",
+    ]
+    assert worker_orchestrator._build_free_cascade_chain(tmp_path, "opencode/free-gamma") == [
+        "opencode/free-gamma",
+        "opencode/free-alpha",
+    ]
+
+
 def test_auto_repair_and_verify_grounding_single_pass():
     bundle = {
         "figures": [

@@ -1,5 +1,5 @@
 """OpenCode Go Free Dual-Worker Orchestrator
-Uses crouton-alpha-free / beam-free to generate and audit multi-article bundles.
+Dynamically discovers free models from the OpenCode catalog/bridge to generate and audit multi-article bundles.
 File-Drop pattern: drafts are written directly to disk to eliminate Supervisor output tax.
 Upgraded with Stage 2 -> Stage 3 Grounded Figure & Verbatim Caption Injection for Slot 1.
 """
@@ -8,10 +8,13 @@ import contextlib
 import sys
 import os
 import json
+import shutil
+import subprocess
 import time
 import re
 from pathlib import Path
 from datetime import datetime
+from urllib.parse import urlencode
 
 if os.name == "nt":
     import msvcrt
@@ -96,17 +99,121 @@ def opencode_bridge_lock(
                 pass
         os.close(fd)
 
-# Available free models in OpenCode Go catalog.
-FREE_MODELS = [
-    "beam-free",               # 1024k context, 131k max output (Fast, Reliable Primary Writer & Reviewer)
-    "longcat-2.5-free",        # 1000k context, 262k max output (Deep Academic Primary Backup)
-]
+def _extract_free_model_ids_from_catalog(models: list[dict]) -> list[str]:
+    """Return provider-qualified IDs for available zero-cost free models."""
+    free_ids: list[str] = []
+    seen: set[str] = set()
+    for item in models:
+        if not isinstance(item, dict):
+            continue
+        status = str(item.get("status") or "").strip().lower()
+        if status in {"disabled", "inactive", "deprecated", "unavailable"}:
+            continue
+        if item.get("enabled") is False or item.get("available") is False:
+            continue
+
+        local_id = item.get("id") or item.get("modelID")
+        provider_id = item.get("providerID") or item.get("provider_id")
+        if not isinstance(local_id, str) or not local_id.strip():
+            continue
+        model_id = f"{provider_id.strip()}/{local_id.strip()}" if isinstance(provider_id, str) and provider_id.strip() else local_id.strip()
+
+        cost = item.get("cost")
+        if not isinstance(cost, dict):
+            continue
+        cache = cost.get("cache") if isinstance(cost.get("cache"), dict) else {}
+        prices = (
+            cost.get("input"),
+            cost.get("output"),
+            cost.get("cache_read", cache.get("read")),
+            cost.get("cache_write", cache.get("write")),
+        )
+        if any(p is None or isinstance(p, bool) or not isinstance(p, (int, float)) or p != 0 for p in prices):
+            continue
+
+        if model_id not in seen:
+            seen.add(model_id)
+            free_ids.append(model_id)
+    return free_ids
+
+
+def discover_free_models(project_root: str | Path | None = None, timeout_seconds: int = 30) -> list[str]:
+    """Dynamically discover zero-cost free models from the OpenCode CLI or bridge."""
+    root = Path(project_root or Path.cwd()).resolve()
+
+    if HAS_OPENCODE and hasattr(core, "CLIENT") and hasattr(core.CLIENT, "inspect"):
+        try:
+            info = core.CLIENT.inspect(raw_root=str(root))
+            if isinstance(info, dict):
+                raw_models = info.get("models") or info.get("available_models") or []
+                if isinstance(raw_models, list):
+                    found = _extract_free_model_ids_from_catalog(raw_models)
+                    if found:
+                        return found
+        except Exception:
+            pass
+
+    configured = os.environ.get("OPENCODE_CLI_PATH", "").strip().strip('"')
+    executable = configured if configured and Path(configured).is_file() else shutil.which("opencode")
+    if not executable:
+        return []
+
+    query = urlencode({"location[directory]": str(root)})
+    args = ["api", "--standalone", "GET", f"/api/model?{query}"]
+    exe_path = Path(executable)
+    if os.name == "nt" and exe_path.suffix.lower() in {".cmd", ".bat"}:
+        cmd = [os.environ.get("COMSPEC", "cmd.exe"), "/d", "/s", "/c", subprocess.list2cmdline([str(exe_path), *args])]
+    else:
+        cmd = [str(exe_path), *args]
+
+    env = os.environ.copy()
+    env["PWD"] = str(root)
+    try:
+        completed = subprocess.run(
+            cmd,
+            cwd=str(root),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_seconds,
+            check=False,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
+        )
+    except Exception:
+        return []
+
+    if completed.returncode != 0:
+        return []
+    try:
+        payload = json.loads(completed.stdout or "")
+    except json.JSONDecodeError:
+        return []
+    data = payload.get("data") if isinstance(payload, dict) else payload
+    if not isinstance(data, list):
+        return []
+    return _extract_free_model_ids_from_catalog(data)
+
+
+def _build_free_cascade_chain(project_root: str | Path, preferred_model: str | None = None) -> list[str]:
+    """Build cascade list from dynamically discovered free models without hardcoded defaults."""
+    discovered = discover_free_models(project_root)
+    if preferred_model and preferred_model.strip():
+        pref = preferred_model.strip()
+        if pref in discovered:
+            return [pref] + [m for m in discovered if m != pref]
+        return [pref] + discovered
+    return discovered
+
 
 def run_free_writer_worker(
     project_root: str,
     slot_info: dict,
     output_file: Path,
-    preferred_model: str = "beam-free",
+    preferred_model: str | None = None,
     paper_bundle_path: Path | None = None,
     figures_cdn_map: dict[int, str] | None = None,
     timeout_seconds: int = 360,
@@ -198,7 +305,9 @@ Target file path: {output_file.resolve()}
 Do NOT execute bash or shell commands. Simply write the content to the target file.
 Do NOT output large blocks of text in your reply message. Simply confirm the file is saved."""
 
-    cascade_chain = [preferred_model] + [m for m in FREE_MODELS if m != preferred_model]
+    cascade_chain = _build_free_cascade_chain(project_root, preferred_model)
+    if not cascade_chain:
+        return {"success": False, "error": "No free models available from OpenCode catalog/CLI."}
     last_error = ""
 
     with opencode_bridge_lock():
@@ -268,7 +377,7 @@ Do NOT output large blocks of text in your reply message. Simply confirm the fil
 
     return {"success": False, "error": f"All free models exhausted. Last error: {last_error}"}
 
-def run_free_reviewer_worker(project_root: str, run_dir: Path, preferred_model: str = "beam-free", timeout_seconds: int = 240) -> dict:
+def run_free_reviewer_worker(project_root: str, run_dir: Path, preferred_model: str | None = None, timeout_seconds: int = 240) -> dict:
     """Dispatches Worker B (reviewer) with automatic cascade fallback across free models."""
     if not HAS_OPENCODE:
         return {"success": False, "error": "opencode-go-bridge not available"}
@@ -298,7 +407,9 @@ Drop your structured inspection report directly into:
 {report_file.resolve()}
 Do NOT execute shell commands."""
 
-    cascade_chain = [preferred_model] + [m for m in FREE_MODELS if m != preferred_model]
+    cascade_chain = _build_free_cascade_chain(project_root, preferred_model)
+    if not cascade_chain:
+        return {"success": False, "error": "No free models available from OpenCode catalog/CLI."}
     last_error = ""
 
     with opencode_bridge_lock():
@@ -388,7 +499,7 @@ def orchestrate_daily_bundle(
                 results["slots"].append({
                     "success": True,
                     "job_id": "cached_disk",
-                    "model": "beam-free",
+                    "model": "cached_disk",
                     "terminal_state": "completed",
                     "output_file": str(slot_file),
                     "usage": {}
@@ -400,7 +511,7 @@ def orchestrate_daily_bundle(
             project_root,
             item,
             slot_file,
-            preferred_model="beam-free",
+            preferred_model=None,
             paper_bundle_path=paper_bundle_path if idx == 1 else None,
             figures_cdn_map=figures_cdn_map if idx == 1 else None,
             timeout_seconds=writer_timeout,
@@ -410,7 +521,7 @@ def orchestrate_daily_bundle(
             raise RuntimeError(f"[Option A Abort] Free Worker Writer failed for Slot {idx}: {writer_res.get('error')}")
         
     print(f"\n[Orchestrator] Dispatching Reviewer for quality assurance...")
-    rev_res = run_free_reviewer_worker(project_root, target_dir, preferred_model="beam-free", timeout_seconds=reviewer_timeout)
+    rev_res = run_free_reviewer_worker(project_root, target_dir, preferred_model=None, timeout_seconds=reviewer_timeout)
     results["reviewer"] = rev_res
     return results
 
