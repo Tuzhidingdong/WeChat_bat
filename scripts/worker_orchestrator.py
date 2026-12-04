@@ -911,6 +911,19 @@ def _throttle_worker_dispatch(
     payload_size = max(0, int(payload_chars))
     req_tokens = _estimate_request_tokens(payload_chars=payload_size, role=role, estimated_tokens=estimated_tokens)
     model_key = str(model_id or "")
+    unlimited_provider = (
+        model_key.startswith("nvidia/")
+        and os.environ.get("WECHAT_WORKER_THROTTLE_UNLIMITED_PROVIDERS", "0").strip() != "1"
+    )
+    if unlimited_provider:
+        # Direct NVIDIA models have no global RPM/TPM cap; keep only a minimal dispatch spacing
+        # while still honoring any active per-model cooldowns in _MODEL_UNAVAILABLE_UNTIL.
+        min_interval = min(min_interval, 1.0)
+        max_rpm = 0
+        max_chars_per_min = 0
+        effective_tpm = 0
+        model_max_rpm = 0
+        model_max_tpm = 0
 
     with _WORKER_DISPATCH_LOCK:
         while True:
@@ -4457,7 +4470,10 @@ def _translate_text_asset(
     total_chunks = len(chunks)
     slot_scope = _sha256_bytes(str(output_dir.resolve()).encode("utf-8"))[:8]
     max_repairs_per_chunk = min(3, max(2, len(model_candidates)))
-    max_total_attempts_per_chunk = min(8, max(4, len(model_candidates) * 2))
+    max_total_attempts_per_chunk = min(
+        max(16, len(model_candidates)),
+        max(4, len(model_candidates) * 2),
+    )
 
     _agent_policy_file = Path(project_root) / ".opencode" / "agents" / "wechat-translator.md"
     agent_policy_sha256 = (

@@ -132,6 +132,51 @@ class RouterProjectShapeTests(unittest.TestCase):
         )
         self.assertEqual(ranked, [])
 
+    def test_example_policy_prioritizes_nvidia_free_models_first(self):
+        import json
+        from pathlib import Path
+
+        policy_path = Path(__file__).resolve().parents[1] / "config" / "opencode_models_policy.example.json"
+        policy = json.loads(policy_path.read_text(encoding="utf-8"))
+        ranked = rank_models(
+            [
+                _project_model("opencode-go", "beam-contributor"),
+                _project_model("nvidia", "moonshotai/kimi-k3.1-pro"),
+                _project_model("nvidia", "minimaxai/minimax-m3.1-flash"),
+            ],
+            role="translator",
+            policy=policy,
+        )
+        self.assertEqual(
+            [item["model_id"] for item in ranked],
+            [
+                "nvidia/moonshotai/kimi-k3.1-pro",
+                "nvidia/minimaxai/minimax-m3.1-flash",
+                "opencode-go/beam-contributor",
+            ],
+        )
+
+    def test_nvidia_provider_bypasses_global_rpm_throttle(self):
+        from unittest.mock import patch
+        from scripts import worker_orchestrator
+
+        with patch.object(worker_orchestrator, "_DISPATCH_HISTORY", worker_orchestrator.deque()), \
+             patch.object(worker_orchestrator, "_LAST_WORKER_DISPATCH_MONO", 0.0), \
+             patch.object(worker_orchestrator, "_COOLDOWN_UNTIL_MONO", 0.0), \
+             patch.object(worker_orchestrator, "_MODEL_UNAVAILABLE_UNTIL", {}), \
+             patch.object(worker_orchestrator.time, "sleep", side_effect=AssertionError("should not sleep")) as _sleep:
+            # Force 4 consecutive dispatches to nvidia/ with min_interval=0; must not trigger global 3-RPM sleep.
+            with patch.dict("os.environ", {"WECHAT_WORKER_DISPATCH_INTERVAL": "0", "WECHAT_WORKER_MAX_RPM": "3"}):
+                for _ in range(4):
+                    slept = worker_orchestrator._throttle_worker_dispatch(
+                        payload_chars=3000,
+                        force=True,
+                        cross_process=False,
+                        model_id="nvidia/moonshotai/kimi-k3.1-pro",
+                        role="translator",
+                    )
+                    self.assertEqual(slept, 0.0)
+
 
 if __name__ == "__main__":
     unittest.main()
