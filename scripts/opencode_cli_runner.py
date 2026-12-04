@@ -859,6 +859,29 @@ def _event_error(events: list[dict[str, Any]]) -> str | None:
 def _pid_running(pid: int) -> bool:
     if pid <= 0:
         return False
+    if os.name == "nt":
+        try:
+            from ctypes import wintypes
+
+            kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            open_process = kernel32.OpenProcess
+            open_process.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+            open_process.restype = wintypes.HANDLE
+            handle = open_process(0x1000, False, int(pid))  # PROCESS_QUERY_LIMITED_INFORMATION
+            if not handle:
+                return False
+            try:
+                exit_code = wintypes.DWORD()
+                get_exit_code = kernel32.GetExitCodeProcess
+                get_exit_code.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+                get_exit_code.restype = wintypes.BOOL
+                if get_exit_code(handle, ctypes.byref(exit_code)):
+                    return int(exit_code.value) == 259  # STILL_ACTIVE
+                return False
+            finally:
+                kernel32.CloseHandle(handle)
+        except Exception:
+            return False
     try:
         os.kill(pid, 0)
         return True
@@ -1233,11 +1256,10 @@ def inspect_cli_job_lifecycle(
         return {"state": "PROCESS_IDENTITY_UNKNOWN", "reason": "supervisor_terminal_state_without_child_exit_code", "job_id": job_id}
     # start_worker passes attempt_id=job_id and the Supervisor uses
     # chunk_id=attempt_id. Never borrow process evidence from another attempt.
+    # Note: record["attempt_id"] may store the caller's logical attempt ID
+    # (distinct from job_id), whereas the sidecar is strictly keyed by job_id.
     if str(sidecar.get("attempt_id") or "") != job_id or str(sidecar.get("chunk_id") or "") != job_id:
         return {"state": "PROCESS_IDENTITY_UNKNOWN", "reason": "supervisor_attempt_chunk_job_id_mismatch", "job_id": job_id}
-    record_attempt = str(record.get("attempt_id") or "").strip()
-    if record_attempt and record_attempt != str(sidecar.get("attempt_id") or ""):
-        return {"state": "PROCESS_IDENTITY_UNKNOWN", "reason": "supervisor_attempt_id_mismatch", "job_id": job_id}
     record_chunk = str(record.get("chunk_id") or "").strip()
     if record_chunk and record_chunk != str(sidecar.get("chunk_id") or ""):
         return {"state": "PROCESS_IDENTITY_UNKNOWN", "reason": "supervisor_chunk_id_mismatch", "job_id": job_id}
@@ -2422,6 +2444,7 @@ class OpenCodeCLIClient:
                 stdout_path=paths["events"],
                 stderr_path=paths["stderr"],
                 cwd=str(root),
+                env=environment,
             )
             process = None
             record["supervisor_pid"] = sup_res.get("supervisor_pid")
@@ -2552,8 +2575,8 @@ class OpenCodeCLIClient:
                     cand_att = str(cand.get("attempt_id") or "")
                     if str(cand.get("job_id") or "") != job_id:
                         sup_warning = "supervisor_job_id_mismatch"
-                    elif rec_att and cand_att and rec_att != cand_att:
-                        sup_warning = f"stale_supervisor_attempt:{cand_att}!={rec_att}"
+                    elif cand_att and cand_att != job_id:
+                        sup_warning = f"stale_supervisor_attempt:{cand_att}!={job_id}"
                     elif rec_sup_pid and cand_sup_pid and int(rec_sup_pid) != int(cand_sup_pid):
                         sup_warning = f"stale_supervisor_pid:{cand_sup_pid}!={rec_sup_pid}"
                     elif rec_created and cand_updated and cand_updated < rec_created:
@@ -2869,6 +2892,7 @@ def run_supervised_cli_job(
     stdout_path: Path | None = None,
     stderr_path: Path | None = None,
     cwd: str | None = None,
+    env: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Dispatch or reconnect to a detached LocalWorkerSupervisor owning the CLI subprocess."""
     from scripts.local_worker_supervisor import LocalWorkerSupervisor, spawn_detached_supervisor
@@ -2895,6 +2919,7 @@ def run_supervised_cli_job(
         stdout_path=stdout_path,
         stderr_path=stderr_path,
         cwd=cwd,
+        env=env,
     )
     return {
         "dispatched": True,

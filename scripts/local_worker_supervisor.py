@@ -217,6 +217,7 @@ def spawn_detached_supervisor(
     stdout_path: Path | None = None,
     stderr_path: Path | None = None,
     cwd: str | None = None,
+    env: dict[str, str] | None = None,
 ) -> int:
     """Launch an independent detached Supervisor process that owns the child CLI subprocess."""
     import sys
@@ -227,8 +228,12 @@ def spawn_detached_supervisor(
             subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200
         )
 
-    cmd = [
-        sys.executable,
+    cmd = [sys.executable]
+    if sys.version_info >= (3, 11):
+        # Prevent scripts/collections.py from shadowing Python stdlib collections
+        # when launching local_worker_supervisor.py directly as a script.
+        cmd.append("-P")
+    cmd.extend([
         str(Path(__file__).resolve()),
         "--state-dir",
         str(state_dir),
@@ -240,7 +245,7 @@ def spawn_detached_supervisor(
         job_id,
         "--output-path",
         str(output_path),
-    ]
+    ])
     if stdout_path is not None:
         cmd.extend(["--stdout-path", str(stdout_path)])
     if stderr_path is not None:
@@ -250,6 +255,7 @@ def spawn_detached_supervisor(
     cmd.extend(["--", *child_cmd])
     proc = subprocess.Popen(
         cmd,
+        env=env,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,

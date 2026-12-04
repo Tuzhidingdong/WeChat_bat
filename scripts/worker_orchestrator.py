@@ -10259,6 +10259,11 @@ Do not use shell commands or write files."""
             file_text = attempt_output_file.read_text(encoding="utf-8", errors="ignore") if attempt_output_file.exists() else ""
             cn_count = count_chinese_chars(file_text)
             file_ok = attempt_output_file.exists() and cn_count >= min_chars and ("# " in file_text)
+            if st not in ("completed", "failed", "interrupted", "outcome_unknown") and not (artifact_receipt and file_ok):
+                timeout_reason = f"writer_wall_timeout_after_{int(timeout_seconds)}s"
+                _cancel_stalled_worker(project_root, str(job_id), timeout_reason)
+                st = "failed"
+                term_res = {"state": "failed", "error": timeout_reason}
             usage = term_res.get("usage_so_far", term_res.get("usage", {}))
             _reconcile_worker_usage(model_id, usage)
             if worker_artifact_is_usable(

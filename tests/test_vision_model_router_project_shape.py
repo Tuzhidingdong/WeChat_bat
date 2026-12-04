@@ -283,6 +283,93 @@ class RouterProjectShapeTests(unittest.TestCase):
             self.assertIn("--standalone", calls[0])
             self.assertNotIn("--standalone", calls[1])
 
+    def test_custom_caller_attempt_id_does_not_trigger_supervisor_mismatch(self):
+        import json
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from scripts import opencode_cli_runner as cli
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            job_id = "cli-" + "a" * 32
+            job_dir = root / "data" / "runtime" / "opencode" / "cli_jobs" / job_id
+            job_dir.mkdir(parents=True)
+            events_path = job_dir / "events.jsonl"
+            events_path.write_text("", encoding="utf-8")
+            (job_dir / "job.json").write_text(json.dumps({
+                "job_id": job_id,
+                "role": "translator",
+                "worker_slot": "translator_body_1_test",
+                "model_id": "nvidia/stepfun-ai/step-5-preview",
+                "attempt_id": "translator_logical_attempt_1",
+                "input_signature": "sig-1",
+                "task_sha256": "task-1",
+                "agent_policy_sha256": "agent-1",
+                "artifact_path": None,
+                "result_path": None,
+                "created_at": "2026-12-04T12:00:00+00:00",
+                "events_path": str(events_path.resolve()),
+                "state": "running",
+                "pid": None,
+                "supervisor_pid": None,
+                "process_start_token": None,
+                "exit_code": None,
+                "requested_session_id": None,
+            }), encoding="utf-8")
+            (job_dir / f"{job_id}.supervisor.json").write_text(json.dumps({
+                "schema_version": 3,
+                "job_id": job_id,
+                "attempt_id": job_id,
+                "chunk_id": job_id,
+                "supervisor_pid": 0,
+                "child_pid": 0,
+                "supervisor_start_token": None,
+                "child_start_token": None,
+                "remote_state": "failed",
+                "local_state": "terminal_failure",
+                "child_exit_code": 1,
+                "output_path": str(events_path.resolve()),
+                "updated_at": "2026-12-04T12:00:00+00:00",
+            }), encoding="utf-8")
+            with patch.object(cli, "_list_job_processes", return_value={}):
+                obs = cli.inspect_cli_job_lifecycle(root, job_id)
+            self.assertNotEqual(obs.get("state"), "PROCESS_IDENTITY_UNKNOWN", f"obs={obs}")
+            self.assertNotEqual(obs.get("reason"), "supervisor_attempt_id_mismatch")
+
+    def test_spawn_detached_supervisor_passes_safe_path_and_env(self):
+        import sys
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from scripts.local_worker_supervisor import spawn_detached_supervisor
+
+        captured = {}
+
+        class _DummyProc:
+            pid = 12345
+
+        def fake_popen(cmd, **kwargs):
+            captured["cmd"] = list(cmd)
+            captured["kwargs"] = dict(kwargs)
+            return _DummyProc()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            with patch("scripts.local_worker_supervisor.subprocess.Popen", side_effect=fake_popen):
+                pid = spawn_detached_supervisor(
+                    state_dir=Path(tmp),
+                    chunk_id="cli-1",
+                    attempt_id="cli-1",
+                    job_id="cli-1",
+                    output_path=Path(tmp) / "events.jsonl",
+                    child_cmd=["opencode-cli.exe", "run"],
+                    env={"PWD": tmp, "NO_COLOR": "1"},
+                )
+        self.assertEqual(pid, 12345)
+        if sys.version_info >= (3, 11):
+            self.assertIn("-P", captured["cmd"][:3])
+        self.assertEqual(captured["kwargs"].get("env"), {"PWD": tmp, "NO_COLOR": "1"})
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -21,7 +21,8 @@
         "nvidia/mistralai/mistral-large-4-1t-a52b",
         "nvidia/minimaxai/minimax-m3.1-flash",
         "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b",
-        "nvidia/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"
+        "nvidia/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+        "opencode-go/iceman-contributor-free"
       ],
       "max_estimated_cost_usd": null,
       "estimated_tokens": {"input": 30000, "output": 30000, "cache_read": 0, "cache_write": 0}
@@ -37,7 +38,8 @@
         "nvidia/mistralai/mistral-large-4-1t-a52b",
         "nvidia/minimaxai/minimax-m3.1-flash",
         "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b",
-        "nvidia/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"
+        "nvidia/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+        "opencode-go/iceman-contributor-free"
       ],
       "max_estimated_cost_usd": null,
       "estimated_tokens": {"input": 40000, "output": 6000, "cache_read": 0, "cache_write": 0}
@@ -53,7 +55,8 @@
         "nvidia/mistralai/mistral-large-4-1t-a52b",
         "nvidia/minimaxai/minimax-m3.1-flash",
         "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b",
-        "nvidia/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"
+        "nvidia/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+        "opencode-go/iceman-contributor-free"
       ],
       "max_estimated_cost_usd": null,
       "estimated_tokens": {"input": 30000, "output": 4000, "cache_read": 0, "cache_write": 0}
@@ -69,7 +72,8 @@
         "nvidia/mistralai/mistral-large-4-1t-a52b",
         "nvidia/minimaxai/minimax-m3.1-flash",
         "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b",
-        "nvidia/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"
+        "nvidia/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+        "opencode-go/iceman-contributor-free"
       ],
       "max_estimated_cost_usd": null,
       "estimated_tokens": {"input": 20000, "output": 4000, "cache_read": 0, "cache_write": 0}
@@ -85,7 +89,8 @@
         "nvidia/mistralai/mistral-large-4-1t-a52b",
         "nvidia/minimaxai/minimax-m3.1-flash",
         "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b",
-        "nvidia/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning"
+        "nvidia/nvidia/nemotron-3-nano-omni-30b-a3b-reasoning",
+        "opencode-go/iceman-contributor-free"
       ],
       "max_estimated_cost_usd": null,
       "estimated_tokens": {"input": 8000, "output": 1000, "cache_read": 0, "cache_write": 0}
