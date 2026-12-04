@@ -175,38 +175,47 @@ def _query_project_models(
     executable = _resolve_cli(cli_executable)
     query = urlencode({"location[directory]": str(project_root)})
     request_path = f"{API_PATH}?{query}"
-    arguments = ["api", "--standalone", "GET", request_path]
-    if cli_runner is not None:
-        completed = cli_runner(executable, arguments, timeout=timeout_seconds, cwd=project_root)
-    else:
-        environment = os.environ.copy()
-        environment["PWD"] = str(project_root)
-        completed = subprocess.run(
-            _command(executable, arguments),
-            cwd=str(project_root),
-            env=environment,
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout_seconds,
-            check=False,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
-        )
-    if completed.returncode != 0:
-        detail = _redact((completed.stderr or "")[-1200:])
-        raise RuntimeError(
-            "OpenCode project model API request failed"
-            + (f": {detail}" if detail else f" (exit code {completed.returncode})")
-        )
-    try:
-        payload = json.loads(completed.stdout or "")
-    except json.JSONDecodeError as exc:
-        raise ValueError("OpenCode model API did not return valid JSON.") from exc
-    data = payload.get("data") if isinstance(payload, dict) else payload
-    return _validate_models(data)
+    last_exc: Exception | None = None
+    for arguments in (
+        ["api", "--standalone", "GET", request_path],
+        ["api", "GET", request_path],
+    ):
+        try:
+            if cli_runner is not None:
+                completed = cli_runner(executable, arguments, timeout=timeout_seconds, cwd=project_root)
+            else:
+                environment = os.environ.copy()
+                environment["PWD"] = str(project_root)
+                completed = subprocess.run(
+                    _command(executable, arguments),
+                    cwd=str(project_root),
+                    env=environment,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    timeout=timeout_seconds,
+                    check=False,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
+                )
+            if completed.returncode != 0:
+                detail = _redact((completed.stderr or "")[-1200:])
+                raise RuntimeError(
+                    "OpenCode project model API request failed"
+                    + (f": {detail}" if detail else f" (exit code {completed.returncode})")
+                )
+            try:
+                payload = json.loads(completed.stdout or "")
+            except json.JSONDecodeError as exc:
+                raise ValueError("OpenCode model API did not return valid JSON.") from exc
+            data = payload.get("data") if isinstance(payload, dict) else payload
+            return _validate_models(data)
+        except Exception as exc:
+            last_exc = exc
+    assert last_exc is not None
+    raise last_exc
 
 
 def load_model_catalog(

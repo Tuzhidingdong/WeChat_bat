@@ -234,6 +234,55 @@ class RouterProjectShapeTests(unittest.TestCase):
             self.assertIsNotNone(stalled)
             self.assertIn("WORKER_STALLED_IDLE", stalled)
 
+    def test_v244_empty_standalone_catalog_falls_back_to_non_standalone(self):
+        import json
+        import subprocess
+        import tempfile
+        from pathlib import Path
+        from scripts.opencode_model_catalog import load_model_catalog
+
+        calls = []
+
+        def runner(executable, arguments, timeout, cwd):
+            calls.append(list(arguments))
+            if "--standalone" in arguments:
+                return subprocess.CompletedProcess(
+                    args=[executable, *arguments],
+                    returncode=0,
+                    stdout=json.dumps({"location": {"directory": str(cwd)}, "data": []}),
+                    stderr="",
+                )
+            return subprocess.CompletedProcess(
+                args=[executable, *arguments],
+                returncode=0,
+                stdout=json.dumps({
+                    "location": {"directory": str(cwd)},
+                    "data": [{
+                        "id": "stepfun-ai/step-5-preview",
+                        "providerID": "nvidia",
+                        "type": "chat",
+                        "status": "active",
+                        "enabled": True,
+                        "cost": [{"input": 0, "output": 0, "cache": {"read": 0, "write": 0}}],
+                        "limit": {"context": 128000, "output": 8192},
+                    }],
+                }),
+                stderr="",
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            snap = load_model_catalog(
+                Path(tmp) / "models.json",
+                project_root=Path(tmp),
+                cli_executable="opencode-cli.exe",
+                cli_runner=runner,
+            )
+            self.assertEqual(snap.source, "live")
+            self.assertEqual(len(snap.models), 1)
+            self.assertEqual(len(calls), 2)
+            self.assertIn("--standalone", calls[0])
+            self.assertNotIn("--standalone", calls[1])
+
 
 if __name__ == "__main__":
     unittest.main()
