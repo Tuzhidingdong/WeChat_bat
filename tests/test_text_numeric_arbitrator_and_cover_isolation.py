@@ -240,3 +240,123 @@ def test_check_duplicate_checks_written_title_even_when_source_title_differs():
     )
     assert is_dup is True
     assert "标题高相似度变体拦截" in reason
+
+
+def test_round3_sentence_repair_retains_valid_chinese_and_resolves_overlapping_spans(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+):
+    from scripts import worker_orchestrator
+
+    t_dir = tmp_path / "translation"
+    t_dir.mkdir(parents=True, exist_ok=True)
+    chunk_path = t_dir / "body_0001.zh.md"
+    chunk_path.write_text("第一句催化剂表现优异并且稳定性极佳。第二句实验结果完全一致。\n", encoding="utf-8")
+    rep_text = "AUDIT_STATUS: FAIL"
+    rep_sha = worker_orchestrator._sha256_bytes(rep_text.encode("utf-8"))
+    (t_dir / "translation_review_job.json").write_text(
+        json.dumps(
+            {
+                "state": "completed",
+                "job_id": "job_test",
+                "translation_dir": str(t_dir),
+                "verdict": "FAIL",
+                "input_signature": "sig_test",
+                "review_round": 2,
+                "report_sha256": rep_sha,
+                "output_sha256": rep_sha,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    body_records = [
+        {"chunk_id": "body_0001", "output_path": str(chunk_path), "source_text": "Sentence 1. Sentence 2."}
+    ]
+
+    # Case 1: Worker returns no valid output -> Round 3 retains valid Chinese sentence instead of failing
+    monkeypatch.setattr(
+        worker_orchestrator,
+        "_validate_reviewer_report",
+        lambda _rep: {
+            "status": "VALID_FAIL",
+            "issues": [
+                {
+                    "issue_id": "iss_1",
+                    "chunk_id": "body_0001",
+                    "action": "REPLACE",
+                    "current_zh": "第一句催化剂表现优异并且稳定性极佳。",
+                    "reason": "polish",
+                    "english_evidence": "Sentence 1.",
+                }
+            ],
+        },
+    )
+    res1 = worker_orchestrator._apply_sentence_level_review_repairs(
+        project_root=str(tmp_path),
+        translation_dir=t_dir,
+        issues=[
+            {
+                "issue_id": "iss_1",
+                "chunk_id": "body_0001",
+                "action": "REPLACE",
+                "current_zh": "第一句催化剂表现优异并且稳定性极佳。",
+                "reason": "polish",
+                "english_evidence": "Sentence 1.",
+            }
+        ],
+        body_records=body_records,
+        translator_candidates=[],  # forces new_sent is None
+        catalog_source="test",
+        allow_over_limit=False,
+        timeout_seconds=10,
+        review_report=rep_text,
+        expected_review_signature="sig_test",
+        expected_review_round=2,
+        allow_retain_on_repair_failure=True,
+    )
+    assert res1["failed_issues"] == []
+    assert res1["unlocated_issues"] == []
+    assert res1["retained_count"] == 1
+    assert "第一句催化剂表现优异并且稳定性极佳。" in chunk_path.read_text(encoding="utf-8")
+
+    # Case 2: Overlapping spans in same chunk -> keep wider edit and skip shadowed overlap
+    issues2 = [
+        {
+            "issue_id": "iss_2",
+            "chunk_id": "body_0001",
+            "action": "DELETE",
+            "current_zh": "第一句催化剂表现优异并且稳定性极佳。",
+            "reason": "wider",
+        },
+        {
+            "issue_id": "iss_3",
+            "chunk_id": "body_0001",
+            "action": "DELETE",
+            "current_zh": "催化剂表现优异",
+            "reason": "narrow_overlap",
+        },
+    ]
+    monkeypatch.setattr(
+        worker_orchestrator,
+        "_validate_reviewer_report",
+        lambda _rep: {"status": "VALID_FAIL", "issues": issues2},
+    )
+    res2 = worker_orchestrator._apply_sentence_level_review_repairs(
+        project_root=str(tmp_path),
+        translation_dir=t_dir,
+        issues=issues2,
+        body_records=body_records,
+        translator_candidates=[],
+        catalog_source="test",
+        allow_over_limit=False,
+        timeout_seconds=10,
+        review_report=rep_text,
+        expected_review_signature="sig_test",
+        expected_review_round=2,
+        allow_retain_on_repair_failure=True,
+    )
+    assert res2["failed_issues"] == []
+    assert res2["deleted_count"] == 1
+    assert res2["retained_count"] == 1
+    assert "第二句实验结果完全一致。" in chunk_path.read_text(encoding="utf-8")

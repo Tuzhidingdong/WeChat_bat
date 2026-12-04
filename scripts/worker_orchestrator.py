@@ -7147,6 +7147,7 @@ def _apply_sentence_level_review_repairs(
     review_report: str | None = None,
     expected_review_signature: str | None = None,
     expected_review_round: int | None = None,
+    allow_retain_on_repair_failure: bool = False,
 ) -> dict[str, Any]:
     """Locate Reviewer-cited Chinese sentences in body/caption chunks, delete DELETE sentences,
     and invoke single-sentence Repair Worker for REPLACE sentences."""
@@ -7284,6 +7285,7 @@ def _apply_sentence_level_review_repairs(
     )
     repaired_count = 0
     deleted_count = 0
+    retained_issues: list[dict[str, str]] = []
     unlocated_issues: list[dict[str, str]] = []
     failed_issues: list[dict[str, str]] = []
     modified_chunks: set[str] = set()
@@ -7476,6 +7478,33 @@ def _apply_sentence_level_review_repairs(
                 except Exception:
                     continue
             if new_sent is None:
+                if allow_retain_on_repair_failure:
+                    existing_seg = chunk_texts[matched_cid][matched_span[0]:matched_span[1]]
+                    if (
+                        existing_seg.strip()
+                        and re.search(r"[\u4e00-\u9fff]", existing_seg)
+                        and not _contains_patch_protocol_markers(existing_seg)
+                        and not _contains_internal_placeholder_markers(existing_seg)
+                    ):
+                        retained_issues.append(iss)
+                        print(
+                            f"  [三轮降级保留] 区块 {matched_cid} 单句修复未产出有效译文，"
+                            f"原句通过基础中文校验，保留原句继续定稿。"
+                        )
+                        continue
+                    # Existing segment is structurally broken; fall back to deleting it cleanly.
+                    edits_by_chunk.setdefault(matched_cid, []).append({
+                        "issue": iss,
+                        "span": matched_span,
+                        "replacement": "",
+                        "kind": "UNCERTAIN_DELETE",
+                        "repair_model": "round3_fallback_delete",
+                        "repair_job_id": "",
+                    })
+                    print(
+                        f"  [三轮降级删除] 区块 {matched_cid} 单句修复失败且原句结构异常，降级删除该句。"
+                    )
+                    continue
                 failed_issues.append(iss)
                 continue
             edits_by_chunk.setdefault(matched_cid, []).append({
@@ -7501,17 +7530,27 @@ def _apply_sentence_level_review_repairs(
             raise RuntimeError(
                 f"[Authority Violation] Attempted chunk modification on {cid} without valid Reviewer REPLACE/DELETE authorization."
             )
-        edits_sorted = sorted(edits, key=lambda e: e["span"][0], reverse=True)
-        # Verify non-overlapping spans
-        overlap = False
-        for i in range(len(edits_sorted) - 1):
-            if edits_sorted[i]["span"][0] < edits_sorted[i + 1]["span"][1]:
-                overlap = True
-                break
-        if overlap:
-            for e in edits_sorted:
-                failed_issues.append(e["issue"])
-            continue
+        # Resolve any overlapping spans deterministically: prefer wider spans first so
+        # one chunk never fails wholesale just because two Reviewer citations overlap.
+        edits_by_priority = sorted(
+            edits,
+            key=lambda e: (-(e["span"][1] - e["span"][0]), e["span"][0]),
+        )
+        accepted_edits: list[dict[str, Any]] = []
+        for candidate_edit in edits_by_priority:
+            c_start, c_end = candidate_edit["span"]
+            overlaps_accepted = any(
+                not (c_end <= acc["span"][0] or c_start >= acc["span"][1])
+                for acc in accepted_edits
+            )
+            if overlaps_accepted:
+                retained_issues.append(candidate_edit["issue"])
+                print(
+                    f"  [重叠区间合并] 区块 {cid} 存在重叠修复区间 ({c_start}, {c_end})，保留主区间并跳过重叠子句。"
+                )
+            else:
+                accepted_edits.append(candidate_edit)
+        edits_sorted = sorted(accepted_edits, key=lambda e: e["span"][0], reverse=True)
 
         orig_text = chunk_texts[cid]
         pre_sha = _sha256_bytes(orig_text.encode("utf-8"))
@@ -7573,6 +7612,8 @@ def _apply_sentence_level_review_repairs(
     return {
         "repaired_count": repaired_count,
         "deleted_count": deleted_count,
+        "retained_count": len(retained_issues),
+        "retained_issues": retained_issues,
         "unlocated_issues": unlocated_issues,
         "failed_issues": failed_issues,
         "modified_chunks": sorted(modified_chunks),
@@ -9074,6 +9115,7 @@ def run_full_translation_worker(
                     review_report=round_fail_report,
                     expected_review_signature=review_input_signature,
                     expected_review_round=review_round,
+                    allow_retain_on_repair_failure=True,
                 )
                 if _r3_res["modified_chunks"]:
                     if _r3_res.get("modified_body_chunks"):
@@ -9123,13 +9165,15 @@ def run_full_translation_worker(
                 manifest["round3_repair_summary"] = {
                     "repaired_count": _r3_res["repaired_count"],
                     "deleted_count": _r3_res["deleted_count"],
+                    "retained_count": _r3_res.get("retained_count", 0),
                     "unlocated_count": len(_r3_res["unlocated_issues"]),
                     "failed_count": len(_r3_res["failed_issues"]),
                 }
                 repair_count = int(_r3_res.get("repaired_count") or 0) + int(_r3_res.get("deleted_count") or 0)
+                retained_count = int(_r3_res.get("retained_count") or 0)
                 if (
                     not _r3_res["unlocated_issues"] and not _r3_res["failed_issues"]
-                    and repair_count > 0 and bool(_r3_res.get("modified_chunks")) and review_round == 2
+                    and (repair_count > 0 or retained_count > 0) and review_round == 2
                 ):
                     manifest["body_chunks"] = body_records
                     manifest["caption_chunks"] = caption_records
