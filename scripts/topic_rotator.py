@@ -161,7 +161,9 @@ def generate_daily_editorial_plan(
     # Select top 3 secondary pillars
     chosen_secondary = [p for _, p in scored_pillars[:3]]
 
-    # 3. For each Secondary Slot (Slots 2, 3, 4), optimize 4D micro-tags via UCB
+    # 3. For each Secondary Slot (Slots 2, 3, 4), optimize 4D micro-tags via UCB.
+    #    Domain tags are reusable across days; only enforce same-day intra-bundle uniqueness.
+    used_secondary_domains: set[str] = set()
     for i, (p_score, pillar) in enumerate(scored_pillars[:3], start=2):
         s_domains = get_account_domain_tags(pillar, account_key)
         # If rank_offset > 0 (e.g., retry on dedup collision), rotate tag choice
@@ -186,10 +188,23 @@ def generate_daily_editorial_plan(
             reverse=True,
         )
 
+        # Pick first domain_tag not already used in today's secondary slots
         s_domain = sorted_domains[rank_offset % len(sorted_domains)]
-        s_angle = sorted_angles[rank_offset % len(sorted_angles)]
-        s_syntax = sorted_syntaxes[rank_offset % len(sorted_syntaxes)]
-        s_sentiment = sorted_sentiments[rank_offset % len(sorted_sentiments)]
+        chosen_domain_idx = rank_offset % len(sorted_domains)
+        for cand_idx in range(len(sorted_domains)):
+            probe_idx = (rank_offset + cand_idx) % len(sorted_domains)
+            cand_domain = sorted_domains[probe_idx]
+            if cand_domain in used_secondary_domains:
+                continue
+            s_domain = cand_domain
+            chosen_domain_idx = probe_idx
+            break
+
+        used_secondary_domains.add(s_domain)
+        angle_idx = (rank_offset + chosen_domain_idx) % len(sorted_angles)
+        s_angle = sorted_angles[angle_idx]
+        s_syntax = sorted_syntaxes[(rank_offset + chosen_domain_idx) % len(sorted_syntaxes)]
+        s_sentiment = sorted_sentiments[(rank_offset + chosen_domain_idx) % len(sorted_sentiments)]
 
         d_score = calculate_ucb_score(s_domain, "domain_tags", weights, total_rounds)
 
@@ -199,16 +214,25 @@ def generate_daily_editorial_plan(
             "pillar_id": pillar["id"],
             "collection_pillar_id": COLLECTION_PILLAR_MAP.get(pillar["id"], "research_data"),
             "pillar_name": pillar["name"],
+            "topic_name": f"{pillar['name']} — {s_domain}",
             "domain_tag": s_domain,
             "angle_tag": s_angle,
             "headline_syntax": s_syntax,
             "sentiment_archetype": s_sentiment,
+            "micro_tags": {
+                "domain": s_domain,
+                "angle": s_angle,
+                "headline_syntax": s_syntax,
+                "sentiment_archetype": s_sentiment,
+            },
             "ucb_pillar_score": round(p_score, 4),
             "ucb_domain_score": round(d_score, 4),
             "target_word_count": 1350,
             "cover_ratio": "1:1",
             "has_math_cards": pillar["id"] in ["github_opensource", "domestic_science_news"],
             "selection_mode": "UCB_ML_OPTIMIZED",
+            "candidate_kind": "taxonomy_direction",
+            "source_backed": False,
         })
 
     plan = {
@@ -225,6 +249,8 @@ def generate_daily_editorial_plan(
     EDITORIAL_DIR.mkdir(parents=True, exist_ok=True)
     plan_file_acc = EDITORIAL_DIR / f"plan_{today.strftime('%Y%m%d')}_{account_key}.json"
     plan_file_acc.write_text(json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8")
+    plan_file_default = EDITORIAL_DIR / f"plan_{today.strftime('%Y%m%d')}.json"
+    plan_file_default.write_text(json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8")
     print(
         f"[TopicRotator v3.0] Plan generated for '{account_key}': "
         f"Slot 1 LOCKED=[{header_pillar['name']}], "
@@ -233,16 +259,112 @@ def generate_daily_editorial_plan(
     return plan
 
 
+def _apply_strategy_to_slots(
+    account_key: str,
+    slots: list[dict],
+    strategy_plan_path: Path | None,
+) -> list[dict]:
+    """Apply weekly_topic_plan.json (manual weights, exclusions, custom topics,
+    and non-expired automatic scores) to Slots 2-4 only. Slot 1 is never touched.
+    """
+    if not slots or strategy_plan_path is None:
+        return slots
+    try:
+        from scripts.weekly_topic_plan import load_effective_strategy
+    except ImportError:
+        from weekly_topic_plan import load_effective_strategy
+
+    strat = load_effective_strategy(account_key, plan_path=strategy_plan_path)
+    if not strat.get("loaded"):
+        return slots
+
+    header = slots[0]
+    secondary = list(slots[1:])
+    excluded = strat.get("excluded_topic_ids", set())
+    twm = strat.get("topic_weight_multipliers", {})
+    swm = strat.get("slot_weight_multipliers", {})
+    auto_valid = strat.get("automatic_valid", False)
+    auto_slots = strat.get("automatic_slots", {})
+    custom_topics = strat.get("custom_topics", [])
+
+    used_ids: set[str] = set()
+    updated_secondary: list[dict] = []
+    for idx, base_slot in enumerate(secondary, start=2):
+        s_key = str(idx)
+        slot_mults = swm.get(s_key, {})
+
+        # Build candidate pool: existing secondary slots + eligible custom topics
+        candidates: list[tuple[float, dict]] = []
+        for cand in secondary:
+            tid = str(cand.get("pillar_id") or "")
+            if tid in excluded:
+                continue
+            score = float(cand.get("ucb_score", 0.5))
+            if auto_valid:
+                for auto_item in auto_slots.get(s_key, []):
+                    if auto_item.get("topic_id") == tid:
+                        score = max(score, float(auto_item.get("score", score)))
+            mult = slot_mults.get(tid, twm.get(tid, 1.0))
+            eff_score = score * float(mult)
+            if tid in used_ids:
+                eff_score *= 0.25
+            candidates.append((eff_score, dict(cand)))
+
+        for ct in custom_topics:
+            tid = ct["topic_id"]
+            if tid in excluded or idx not in ct.get("allowed_slots", []):
+                continue
+            mult = slot_mults.get(tid, twm.get(tid, 1.0))
+            eff_score = 0.75 * float(mult)
+            if tid in used_ids:
+                eff_score *= 0.25
+            ct_slot = dict(base_slot)
+            ct_slot.update({
+                "pillar_id": tid,
+                "pillar_name": ct["name"],
+                "topic_id": tid,
+                "topic_name": ct["name"],
+                "description": ct["description"],
+                "keywords": ct.get("keywords", []),
+                "account_ids": ct.get("account_ids", []),
+                "generation_guidance": ct.get("generation_guidance", ""),
+                "is_custom": True,
+                "domain_tag": ct["keywords"][0] if ct.get("keywords") else ct["name"],
+            })
+            candidates.append((eff_score, ct_slot))
+
+        if not candidates:
+            updated_secondary.append(base_slot)
+            continue
+
+        candidates.sort(key=lambda x: x[0], reverse=True)
+        chosen = candidates[0][1]
+        chosen["strategy_applied"] = True
+        chosen["strategy_score"] = round(candidates[0][0], 4)
+        used_ids.add(str(chosen.get("pillar_id") or ""))
+        updated_secondary.append(chosen)
+
+    return [header] + updated_secondary
+
+
 def select_daily_bundle(
     k_sub: int = 3,
     account_key: str = "guoke_lowcarbon",
     rank_offset: int = 0,
+    strategy_plan_path: Path | None = None,
 ) -> list[dict]:
     """Compatibility wrapper used by the daily-draft pipeline."""
     if k_sub < 1 or k_sub > 3:
         raise ValueError("The current daily bundle supports one header plus one to three secondary articles.")
     plan = generate_daily_editorial_plan(account_key=account_key, rank_offset=rank_offset)
     slots = plan.get("slots", [])
+    if strategy_plan_path is None:
+        try:
+            from scripts.weekly_topic_plan import WEEKLY_TOPIC_PLAN_PATH
+        except ImportError:
+            from weekly_topic_plan import WEEKLY_TOPIC_PLAN_PATH
+        strategy_plan_path = WEEKLY_TOPIC_PLAN_PATH
+    slots = _apply_strategy_to_slots(account_key, slots, strategy_plan_path)
     return slots[: k_sub + 1]
 
 

@@ -18,7 +18,10 @@ import shutil
 from pathlib import Path
 from typing import Dict, List, Any, Tuple
 from PIL import Image, ImageDraw, ImageFont
-from playwright.sync_api import sync_playwright
+try:
+    from playwright.sync_api import sync_playwright
+except ImportError:  # Keep deterministic caption utilities importable without browser extras.
+    sync_playwright = None
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
@@ -179,9 +182,16 @@ def stage_and_upload_account_assets(
     doi_slug: str,
     date_compact: str,
     bundle_path: Path,
-    cover_files: Dict[str, Path]
+    cover_files: Dict[str, Path],
+    use_api_draft: bool = False,
 ) -> Dict[str, Any]:
-    """Stages all 1..N figures with immutable naming and uploads all covers + figures to WeChat CDN."""
+    """Stages all 1..N figures with immutable naming and uploads all covers + figures to WeChat.
+
+    - use_api_draft=False (default): uploads/reconciles via authenticated Edge CDP material library.
+    - use_api_draft=True: uploads via WeChat Official Account API (no browser/CDP). Uses
+      /cgi-bin/material/add_material for permanent image materials; returns media_id as file_id
+      and material URL as cdn_url for downstream draft construction.
+    """
     bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
     figures = sorted(bundle.get("figures", []), key=lambda f: int(f["fig_id"]))
     acc_short = account_short_key(account_name)
@@ -206,103 +216,145 @@ def stage_and_upload_account_assets(
         staged_figs.append((fid_num, dst_p))
 
     all_to_upload: List[Path] = list(cover_files.values()) + [p for _, p in staged_figs]
-
-    with open("config/accounts.json", "r", encoding="utf-8") as f:
-        acc_cfg = json.load(f)
-    acc = acc_cfg.get("accounts", acc_cfg)[account_name]
-
-    print(f"\n[AssetUploader] Uploading {len(all_to_upload)} standardized assets to 【{acc['display_name']}】...")
+    print(f"\n[AssetUploader] Uploading {len(all_to_upload)} standardized assets for {account_name} (mode={'api' if use_api_draft else 'edge_cdp'})...")
     uploaded_by_name: Dict[str, Dict[str, Any]] = {}
 
-    prof_dir = Path(acc["profile_dir"])
-    for lock_name in ["SingletonLock", "SingletonCookie", "SingletonSocket"]:
-        lp = prof_dir / lock_name
-        if lp.exists():
-            try:
-                lp.unlink()
-            except OSError:
-                pass
-
-    with sync_playwright() as p:
-        ctx = p.chromium.launch_persistent_context(
-            acc["profile_dir"],
-            channel="msedge",
-            headless=True,
-            args=["--no-first-run", "--disable-background-networking"]
-        )
-        page = ctx.pages[0] if ctx.pages else ctx.new_page()
-        page.goto("https://mp.weixin.qq.com/", wait_until="domcontentloaded")
-        page.wait_for_timeout(2200)
-        m = re.search(r"token=(\d+)", page.url)
-        if not m:
-            ctx.close()
-            raise RuntimeError(f"WeChat session expired for {account_name}")
-        token = m.group(1)
-
-        filepage_url = f"https://mp.weixin.qq.com/cgi-bin/filepage?token={token}&lang=zh_CN&type=2"
-        page.goto(filepage_url, wait_until="domcontentloaded")
-        page.wait_for_timeout(2200)
-
-        res = page.evaluate("""async (t) => {
-            const resp = await fetch('/cgi-bin/filepage?token=' + t + '&lang=zh_CN&f=json&ajax=1&type=2&begin=0&count=100');
-            return await resp.json();
-        }""", token)
-        items = res.get("page_info", {}).get("file_item", [])
-        seen_file_ids: set[str] = {
-            str(it.get("file_id")).strip()
-            for it in items
-            if str(it.get("file_id") or "").strip()
-        }
-
+    if use_api_draft:
+        from scripts.wechat_api import load_account, WeChatClient, WeChatError
+        account = load_account(account_name)
+        if not account.get("allow_api_draft", False):
+            raise RuntimeError(
+                f"Account {account_name} does not allow API draft creation (allow_api_draft is false). "
+                "Enable it explicitly in config/accounts.json for the target account before API draft submission."
+            )
+        client = WeChatClient(account["app_id"], account["app_secret"], account["key"])
         for fp in all_to_upload:
             abs_p = fp.resolve()
-            matched = [it for it in items if it.get("name") == abs_p.name and it.get("cdn_url")]
-            if matched:
-                fid = matched[0]["file_id"]
-                cdn_url = matched[0]["cdn_url"]
-                uploaded_by_name[abs_p.name] = {"file_id": fid, "cdn_url": cdn_url, "cover_name": abs_p.name}
-                seen_file_ids.add(str(fid).strip())
-                print(f"  [Cached] {abs_p.name} (fid={fid})")
-            else:
-                print(f"  [Uploading] {abs_p.name} ({abs_p.stat().st_size:,} bytes)...")
-                page.locator('input[type="file"]').first.set_input_files(str(abs_p))
-                page.wait_for_timeout(2000)
-                matched_item = None
-                last_seen_names: List[str] = []
-                for poll_idx in range(20):
-                    res_up = None
-                    try:
-                        res_up = page.evaluate("""async (t) => {
-                            const resp = await fetch('/cgi-bin/filepage?token=' + t + '&lang=zh_CN&f=json&ajax=1&type=2&begin=0&count=20');
-                            return await resp.json();
-                        }""", token)
-                    except Exception:
-                        page.wait_for_timeout(1500)
-                        page.goto(filepage_url, wait_until="domcontentloaded")
-                        page.wait_for_timeout(1500)
-                        continue
-                    latest = (res_up or {}).get("page_info", {}).get("file_item", [])
-                    last_seen_names = [str(it.get("name") or "") for it in latest[:5]]
-                    matched_item = _match_uploaded_file_item(latest, abs_p.name, seen_file_ids)
-                    if matched_item:
-                        break
-                    if poll_idx < 19:
-                        page.wait_for_timeout(1500)
-                if not matched_item:
-                    ctx.close()
-                    raise RuntimeError(
-                        f"Timed out waiting for uploaded asset '{abs_p.name}' to appear in WeChat media library "
-                        f"(latest media names: {last_seen_names})"
-                    )
-                fid = matched_item["file_id"]
-                cdn_url = matched_item["cdn_url"]
-                uploaded_by_name[abs_p.name] = {"file_id": fid, "cdn_url": cdn_url, "cover_name": abs_p.name}
-                seen_file_ids.add(str(fid).strip())
-                items.insert(0, matched_item)
-                print(f"  [Uploaded] {abs_p.name} -> fid={fid}")
-                page.wait_for_timeout(800)
+            if not abs_p.is_file():
+                raise RuntimeError(f"Asset file missing before upload: {abs_p}")
+            print(f"  [Uploading/API] {abs_p.name} ({abs_p.stat().st_size:,} bytes)...")
+            result = client.upload("/cgi-bin/material/add_material", abs_p, {"type": "image"})
+            media_id = result.get("media_id")
+            url = result.get("url") or result.get("cdn_url") or ""
+            if not media_id:
+                raise RuntimeError(f"material/add_material returned no media_id for {abs_p.name}: {result}")
+            # Keep keys compatible with existing pipeline expectations.
+            uploaded_by_name[abs_p.name] = {
+                "file_id": str(media_id),
+                "media_id": str(media_id),
+                "cdn_url": str(url),
+                "url": str(url),
+                "cover_name": abs_p.name,
+            }
+            print(f"  [Uploaded/API] {abs_p.name} -> media_id={media_id}")
+    else:
+        if sync_playwright is None:
+            raise RuntimeError("Playwright is required for WeChat CDN uploads; install the browser extra.")
+        project_root = Path(__file__).resolve().parents[1]
+        acc_cfg_path = project_root / "config" / "accounts.json"
+        acc_cfg = json.loads(acc_cfg_path.read_text(encoding="utf-8"))
+        acc = (acc_cfg.get("accounts") or acc_cfg)[account_name]
+        profile_dir = Path(acc.get("profile_dir") or f"data/browser-profiles/{account_name}")
+        if not profile_dir.is_absolute():
+            profile_dir = project_root / profile_dir
+        if not profile_dir.is_dir():
+            raise RuntimeError(
+                f"Persistent Edge profile does not exist for {account_name}: {profile_dir}. "
+                "Upload will not create or replace a browser profile."
+            )
+        with sync_playwright() as p:
+            ctx = p.chromium.launch_persistent_context(
+                str(profile_dir),
+                channel="msedge",
+                headless=True,
+                viewport={"width": 1440, "height": 960},
+                args=["--no-first-run", "--disable-background-networking"],
+            )
+            try:
+                page = ctx.pages[0] if ctx.pages else ctx.new_page()
+                page.goto("https://mp.weixin.qq.com/", wait_until="domcontentloaded", timeout=45000)
+                page.wait_for_timeout(2200)
+                m = re.search(r"token=(\d+)", str(getattr(page, "url", "") or ""))
+                if not m:
+                    raise RuntimeError(f"WeChat session expired for {account_name}")
+                token = m.group(1)
 
-        ctx.close()
+                browser_cfg_path = project_root / "config" / "browser.json"
+                if browser_cfg_path.is_file():
+                    browser_cfg = json.loads(browser_cfg_path.read_text(encoding="utf-8"))
+                    selector = (browser_cfg.get("selectors") or {}).get("account_name", "")
+                    if isinstance(selector, str) and selector.strip():
+                        from scripts.browser_control import read_account_identity_with_fallback, verify_account_identity
+                        observed, identity_error, matched_selector = read_account_identity_with_fallback(page, selector)
+                        if not observed:
+                            raise RuntimeError(
+                                f"Account identity selector not unique/visible for {account_name}: {identity_error}"
+                            )
+                        verify_account_identity(str(acc.get("display_name") or ""), observed)
+
+                filepage_url = f"https://mp.weixin.qq.com/cgi-bin/filepage?token={token}&lang=zh_CN&type=2"
+                page.goto(filepage_url, wait_until="domcontentloaded", timeout=45000)
+                page.wait_for_timeout(2200)
+
+                res = page.evaluate("""async (t) => {
+                    const resp = await fetch('/cgi-bin/filepage?token=' + t + '&lang=zh_CN&f=json&ajax=1&type=2&begin=0&count=100');
+                    return await resp.json();
+                }""", token)
+                items = res.get("page_info", {}).get("file_item", [])
+                seen_file_ids: set[str] = {
+                    str(it.get("file_id")).strip()
+                    for it in items
+                    if str(it.get("file_id") or "").strip()
+                }
+
+                for fp in all_to_upload:
+                    abs_p = fp.resolve()
+                    matched = [it for it in items if it.get("name") == abs_p.name and it.get("cdn_url")]
+                    if matched:
+                        fid = matched[0]["file_id"]
+                        cdn_url = matched[0]["cdn_url"]
+                        uploaded_by_name[abs_p.name] = {"file_id": fid, "cdn_url": cdn_url, "cover_name": abs_p.name}
+                        seen_file_ids.add(str(fid).strip())
+                        print(f"  [Cached] {abs_p.name} (fid={fid})")
+                    else:
+                        print(f"  [Uploading] {abs_p.name} ({abs_p.stat().st_size:,} bytes)...")
+                        page.locator('input[type="file"]').first.set_input_files(str(abs_p))
+                        page.wait_for_timeout(2000)
+                        matched_item = None
+                        last_seen_names: List[str] = []
+                        for poll_idx in range(20):
+                            res_up = None
+                            try:
+                                res_up = page.evaluate("""async (t) => {
+                                    const resp = await fetch('/cgi-bin/filepage?token=' + t + '&lang=zh_CN&f=json&ajax=1&type=2&begin=0&count=20');
+                                    return await resp.json();
+                                }""", token)
+                            except Exception:
+                                page.wait_for_timeout(1500)
+                                page.goto(filepage_url, wait_until="domcontentloaded", timeout=45000)
+                                page.wait_for_timeout(1500)
+                                continue
+                            latest = (res_up or {}).get("page_info", {}).get("file_item", [])
+                            last_seen_names = [str(it.get("name") or "") for it in latest[:5]]
+                            matched_item = _match_uploaded_file_item(latest, abs_p.name, seen_file_ids)
+                            if matched_item:
+                                break
+                            if poll_idx < 19:
+                                page.wait_for_timeout(1500)
+                        if not matched_item:
+                            raise RuntimeError(
+                                f"Timed out waiting for uploaded asset '{abs_p.name}' to appear in WeChat media library "
+                                f"(latest media names: {last_seen_names})"
+                            )
+                        fid = matched_item["file_id"]
+                        cdn_url = matched_item["cdn_url"]
+                        uploaded_by_name[abs_p.name] = {"file_id": fid, "cdn_url": cdn_url, "cover_name": abs_p.name}
+                        seen_file_ids.add(str(fid).strip())
+                        items.insert(0, matched_item)
+                        print(f"  [Uploaded] {abs_p.name} -> fid={fid}")
+                        page.wait_for_timeout(800)
+            finally:
+                ctx.close()
 
     fig_cdn_map: Dict[int, str] = {}
     for fid_num, dst_p in staged_figs:
@@ -321,34 +373,55 @@ def stage_and_upload_account_assets(
     }
 
 def _extract_caption_subpanels(zh_caption: str) -> List[str]:
-    """Extracts all subpanel letters referenced in a Chinese figure caption (e.g. a, b-d, f, g, （a）)."""
+    """Extract only leading panel labels, including grouped clauses joined by Chinese connectors."""
     found: List[str] = []
-    # Strip leading '图 X ｜ 标题。'
     body = re.sub(r"^图\s*\d+\s*[｜|：:][^。；;]*[。；;]?\s*", "", zh_caption.strip())
-    clauses = [c.strip() for c in re.split(r"[；;。]", body) if c.strip()]
-    for clause in clauses:
-        # Match leading subpanel expression at the start of a clause:
-        # e.g., "a，...", "a–c，...", "g-k, ...", "f, g，...", "（a）..."
-        m_lead = re.match(
-            r"^[（(]?([a-z](?:\s*[-–—~至,，、]\s*[a-z])*)[）)]?(?:\s*[，,、：:]|\s+)",
-            clause,
-        )
-        if not m_lead:
+    leading_panel = re.compile(
+        r"^(?:[（(]([a-z](?:\s*[-–—~至,，、]\s*[a-z])*)[）)]|[（(]?([a-z](?:\s*[-–—~至,，、]\s*[a-z])*)[）)]?(?:\s*[，,、：:]|\s+))",
+        re.IGNORECASE,
+    )
+
+    clauses: List[str] = []
+    for base_clause in re.split(r"[；;。]", body):
+        base_clause = base_clause.strip()
+        if not base_clause:
             continue
-        expr = m_lead.group(1)
-        # Expand any ranges inside the leading expression (e.g. a-c, g-k)
-        for rm in re.finditer(r"([a-z])\s*[-–—~至]\s*([a-z])", expr):
-            s_c, e_c = ord(rm.group(1)), ord(rm.group(2))
-            if s_c <= e_c and (e_c - s_c) <= 12:
-                for c in range(s_c, e_c + 1):
-                    ch = chr(c)
-                    if ch not in found:
-                        found.append(ch)
-        # Extract individual letters in the leading expression
-        for lm in re.finditer(r"([a-z])", expr):
-            ch = lm.group(1)
-            if ch not in found:
-                found.append(ch)
+        # Split "以及（c）..." only when the preceding text itself starts
+        # with a recognized panel label. Do not turn prose like "结果与（a）不同"
+        # into a false panel clause.
+        connected = re.split(
+            r"\s*(?:以及|及|与|和)\s*(?=[（(][a-z][）)])",
+            base_clause,
+            flags=re.IGNORECASE,
+        )
+        if len(connected) > 1:
+            first_part = connected[0].strip()
+            # A leading connector (e.g. "以及（b）...") may begin a new
+            # semicolon-delimited panel clause. A connector inside ordinary
+            # prose (e.g. "结果与（a）不同") is not treated as a panel marker.
+            if not first_part or leading_panel.match(first_part):
+                clauses.extend(part.strip() for part in connected if part.strip())
+            else:
+                clauses.append(base_clause)
+        else:
+            clauses.append(base_clause)
+
+    for clause in clauses:
+        match = leading_panel.match(clause)
+        if not match:
+            continue
+        expression = (match.group(1) or match.group(2) or "").lower()
+        for range_match in re.finditer(r"([a-z])\s*[-–—~至]\s*([a-z])", expression):
+            start_code, end_code = ord(range_match.group(1)), ord(range_match.group(2))
+            if start_code <= end_code and (end_code - start_code) <= 12:
+                for code in range(start_code, end_code + 1):
+                    letter = chr(code)
+                    if letter not in found:
+                        found.append(letter)
+        for letter_match in re.finditer(r"[a-z]", expression):
+            letter = letter_match.group(0)
+            if letter not in found:
+                found.append(letter)
     return sorted(found)
 
 def verify_grounding_assertions(bundle: dict, md_text: str) -> None:
@@ -383,9 +456,27 @@ def verify_grounding_assertions(bundle: dict, md_text: str) -> None:
 
     # Gate 2 & 3: Subpanel Inventory & Key Technical Token Alignment
     tech_tokens = ["XRD", "SEM", "TEM", "HRTEM", "STEM", "HAADF", "EDS", "XANES", "EXAFS", "XPS", "Raman", "FTIR", "EELS", "DFT", "AIMD", "GITT", "EIS", "LSV", "CV", "Tafel"]
+    def _resolve_allowed_subpanels(fig_obj: dict) -> set[str]:
+        detected = {str(s).strip().lower() for s in (fig_obj.get("subpanels_detected") or []) if str(s).strip()}
+        if detected:
+            return detected
+        clauses = fig_obj.get("subpanel_clauses") or {}
+        if isinstance(clauses, dict) and clauses:
+            recovered: set[str] = set()
+            for k in clauses:
+                ks = str(k).strip().lower()
+                if len(ks) == 1 and "a" <= ks <= "z":
+                    recovered.add(ks)
+                elif len(ks) == 3 and ks[1] == "-" and "a" <= ks[0] <= ks[2] <= "z":
+                    for code in range(ord(ks[0]), ord(ks[2]) + 1):
+                        recovered.add(chr(code))
+            if recovered:
+                return recovered
+        return set()
+
     for fig in figures:
         fid = int(fig["fig_id"])
-        allowed = set(fig.get("subpanels_detected", []))
+        allowed = _resolve_allowed_subpanels(fig)
         zh_cap = captions_by_id[fid]
         found_sub = set(_extract_caption_subpanels(zh_cap))
 
@@ -396,10 +487,10 @@ def verify_grounding_assertions(bundle: dict, md_text: str) -> None:
                 f"Ground-truth subpanels in PDF: {sorted(allowed)}\nCaption: {zh_cap}"
             )
         if allowed:
-            max_allowed = max(allowed)
-            if max_allowed not in found_sub:
+            missing_sub = sorted(allowed - found_sub)
+            if missing_sub:
                 raise AssertionError(
-                    f"[SUBPANEL_TRUNCATION_VIOLATION] Figure {fid} caption omitted tail subpanel '{max_allowed}'! "
+                    f"[SUBPANEL_TRUNCATION_VIOLATION] Figure {fid} caption omitted subpanels {missing_sub}! "
                     f"Expected subpanels {sorted(allowed)}, but only found {sorted(found_sub)}.\nCaption: {zh_cap}"
                 )
 
@@ -601,45 +692,6 @@ def synthesize_grounded_zh_caption(fig: dict) -> str:
     return f"图 {fid} ｜ {zh_head}。" + "；".join(sub_parts) + "。"
 
 
-def repair_markdown_grounding(
-    bundle: dict,
-    md_text: str,
-    fig_cdn_map: Optional[Dict[int, str]] = None,
-) -> str:
-    """Deterministically repairs figure captions/embeddings from Stage 2 ground-truth
-    `bundle['figures']` in a single local pass (no external calls, no loops).
-    """
-    figures = sorted(bundle.get("figures", []), key=lambda f: int(f["fig_id"]))
-    repaired_md = md_text
-
-    for fig in figures:
-        fid = int(fig["fig_id"])
-        allowed = set(fig.get("subpanels_detected", []))
-        grounded_cap = synthesize_grounded_zh_caption(fig)
-        cdn_url = (fig_cdn_map or {}).get(fid, f"https://mmbiz.qpic.cn/fig_{fid}.png")
-
-        pat = re.compile(rf"^!\[图\s*{fid}\s*[｜|：:][^\]]*\]\((https?://[^\)\s]+)\)\s*$", flags=re.MULTILINE)
-        m = pat.search(repaired_md)
-        if m:
-            existing_url = m.group(1)
-            cur_alt_m = re.match(r"^!\[(.+)\]\(", m.group(0).strip())
-            cur_alt = cur_alt_m.group(1) if cur_alt_m else ""
-            found_sub = set(_extract_caption_subpanels(cur_alt))
-            illegal = found_sub - allowed
-            missing_tail = bool(allowed and max(allowed) not in found_sub)
-            bad_prefix = not bool(re.match(r"^图\s*\d+\s*｜\s*.+$", cur_alt))
-            if illegal or missing_tail or bad_prefix:
-                repaired_md = pat.sub(f"![{grounded_cap}]({existing_url})", repaired_md, count=1)
-        else:
-            insert_block = f"\n\n![{grounded_cap}]({cdn_url})\n\n"
-            if "文献信息：" in repaired_md:
-                repaired_md = repaired_md.replace("文献信息：", insert_block + "文献信息：", 1)
-            else:
-                repaired_md += insert_block
-
-    return repaired_md
-
-
 def auto_repair_and_verify_grounding(
     bundle: dict,
     md_text: str,
@@ -656,83 +708,55 @@ def auto_repair_and_verify_grounding(
     except AssertionError as err:
         print(f"  [Grounding Auto-Repair] Detected gate mismatch ({err}); executing deterministic Stage 2 alignment...")
 
-    repaired_md = repair_markdown_grounding(bundle, md_text, fig_cdn_map=fig_cdn_map)
+    figures = sorted(bundle.get("figures", []), key=lambda f: int(f["fig_id"]))
+    repaired_md = md_text
+
+    def _resolve_allowed_subpanels(fig_obj: dict) -> set[str]:
+        detected = {str(s).strip().lower() for s in (fig_obj.get("subpanels_detected") or []) if str(s).strip()}
+        if detected:
+            return detected
+        clauses = fig_obj.get("subpanel_clauses") or {}
+        if isinstance(clauses, dict) and clauses:
+            recovered: set[str] = set()
+            for k in clauses:
+                ks = str(k).strip().lower()
+                if len(ks) == 1 and "a" <= ks <= "z":
+                    recovered.add(ks)
+                elif len(ks) == 3 and ks[1] == "-" and "a" <= ks[0] <= ks[2] <= "z":
+                    for code in range(ord(ks[0]), ord(ks[2]) + 1):
+                        recovered.add(chr(code))
+            if recovered:
+                return recovered
+        return set()
+
+    for fig in figures:
+        fid = int(fig["fig_id"])
+        allowed = _resolve_allowed_subpanels(fig)
+        grounded_cap = synthesize_grounded_zh_caption(fig)
+        cdn_url = (fig_cdn_map or {}).get(fid, f"https://mmbiz.qpic.cn/fig_{fid}.png")
+
+        pat = re.compile(rf"^!\[图\s*{fid}\s*[｜|：:][^\]]*\]\((https?://[^\)\s]+)\)\s*$", flags=re.MULTILINE)
+        m = pat.search(repaired_md)
+        if m:
+            existing_url = m.group(1)
+            # Check if this specific figure's caption violates Gate 2
+            cur_alt_m = re.match(r"^!\[(.+)\]\(", m.group(0).strip())
+            cur_alt = cur_alt_m.group(1) if cur_alt_m else ""
+            found_sub = set(_extract_caption_subpanels(cur_alt))
+            illegal = found_sub - allowed
+            missing_tail = bool(allowed and max(allowed) not in found_sub)
+            bad_prefix = not bool(re.match(r"^图\s*\d+\s*｜\s*.+$", cur_alt))
+            if illegal or missing_tail or bad_prefix:
+                repaired_md = pat.sub(f"![{grounded_cap}]({existing_url})", repaired_md, count=1)
+        else:
+            # Insert missing figure before the reference footer
+            insert_block = f"\n\n![{grounded_cap}]({cdn_url})\n\n"
+            if "文献信息：" in repaired_md:
+                repaired_md = repaired_md.replace("文献信息：", insert_block + "文献信息：", 1)
+            else:
+                repaired_md += insert_block
 
     # Re-verify strictly after repair
     verify_grounding_assertions(bundle, repaired_md)
     return repaired_md
-
-
-_UNIT_NUMBER_RE = re.compile(
-    r"(?<![A-Za-z0-9.])(-?\d+(?:\.\d+)?)\s*"
-    r"(mAh\s*/?\s*g|m2/g|m²/g|F/g|S/cm|wt\s*%|at\s*%|°C|℃|meV|eV|GPa|MPa|kJ|"
-    r"mV|mA|mW|nm|μm|um|pm|Å|bar|atm|min|ms|ns|ps|cycles|K|V|A|W|h|%|次|圈)"
-    r"(?![A-Za-z])"
-)
-_BARE_NUMBER_RE = re.compile(r"-?\d+(?:\.\d+)?")
-
-
-def _normalize_numeric_token(raw: str) -> str:
-    try:
-        val = float(raw)
-        if val.is_integer():
-            return str(int(val))
-        return f"{val:g}"
-    except ValueError:
-        return raw
-
-
-def check_numerical_consistency(bundle: dict, md_text: str) -> list[str]:
-    """Non-blocking spot check comparing unit-bearing numbers in translated Markdown
-    against numbers present in the Stage 2 extracted bundle. Prints warnings only."""
-    try:
-        clean_md = re.sub(r"https?://[^\s\)\]]+", " ", md_text)
-        clean_md = re.sub(r"10\.\d{4,9}/[-._;()/:A-Za-z0-9]+", " ", clean_md)
-
-        source_chunks = [str(bundle.get("abstract", ""))]
-        for sec in bundle.get("sections", []) or []:
-            if isinstance(sec, dict):
-                if sec.get("title"):
-                    source_chunks.append(str(sec["title"]))
-                paras = sec.get("paragraphs")
-                if isinstance(paras, list):
-                    source_chunks.extend(str(p) for p in paras if p)
-                elif isinstance(paras, str) and paras:
-                    source_chunks.append(paras)
-                if sec.get("text"):
-                    source_chunks.append(str(sec["text"]))
-                if sec.get("content"):
-                    source_chunks.append(str(sec["content"]))
-            else:
-                source_chunks.append(str(sec))
-        if bundle.get("full_text"):
-            source_chunks.append(str(bundle.get("full_text")))
-        for fig in bundle.get("figures", []) or []:
-            source_chunks.append(str(fig.get("full_caption", "")))
-        source_text = "\n".join(source_chunks)
-
-        if not source_text.strip():
-            return []
-
-        source_nums = {_normalize_numeric_token(m) for m in _BARE_NUMBER_RE.findall(source_text)}
-        mismatches: list[str] = []
-        seen: set[str] = set()
-        for num_str, unit in _UNIT_NUMBER_RE.findall(clean_md):
-            norm = _normalize_numeric_token(num_str)
-            token = f"{num_str}{unit}"
-            if norm not in source_nums and token not in seen:
-                seen.add(token)
-                mismatches.append(token)
-
-        if mismatches:
-            preview = ", ".join(mismatches[:10])
-            extra = f" (+{len(mismatches) - 10} more)" if len(mismatches) > 10 else ""
-            print(
-                f"  [Numeric Spot-Check WARNING] {len(mismatches)} unit-bearing value(s) in translation "
-                f"not directly matched in Stage 2 source text: {preview}{extra}"
-            )
-        return mismatches
-    except Exception as exc:
-        print(f"  [Numeric Spot-Check WARNING] Check skipped due to error: {exc}")
-        return []
 

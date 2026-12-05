@@ -43,19 +43,23 @@ _GREEK = {
 
 _MATH_SYMBOLS = {
     "cdots": "⋯", "dots": "…", "ldots": "…", "vdots": "⋮", "ddots": "⋱",
-    "times": "×", "otimes": "⊗", "pm": "±", "mp": "∓", "cdot": "·",
+    "times": "×", "otimes": "⊗", "pm": "±", "mp": "∓", "cdot": "·", "bullet": "•",
     "ast": "∗", "star": "⋆", "div": "÷", "degree": "°", "circ": "°", "AA": "Å",
     "approx": "≈", "sim": "∼", "simeq": "≃", "cong": "≅", "equiv": "≡",
     "ne": "≠", "neq": "≠", "le": "≤", "leq": "≤", "ge": "≥", "geq": "≥",
+    "lesssim": "≲", "gtrsim": "≳",
     "ll": "≪", "gg": "≫", "infty": "∞", "propto": "∝", "partial": "∂",
     "nabla": "∇", "ell": "ℓ", "hbar": "ℏ", "Re": "ℜ", "Im": "ℑ",
+    "dagger": "†", "ddagger": "‡",
     "in": "∈", "notin": "∉", "subset": "⊂", "subseteq": "⊆",
     "supset": "⊃", "supseteq": "⊇", "cap": "∩", "cup": "∪",
     "forall": "∀", "exists": "∃", "emptyset": "∅",
     "rightarrow": "→", "to": "→", "leftarrow": "←", "Rightarrow": "⇒",
     "longrightarrow": "⟶", "longleftarrow": "⟵", "Longrightarrow": "⟹",
     "Leftarrow": "⇐", "Leftrightarrow": "⇔", "leftrightarrow": "↔",
+    "rightleftharpoons": "⇌", "leftharpoons": "⇌", "leftrightharpoons": "⇌",
     "uparrow": "↑", "downarrow": "↓", "mapsto": "↦",
+    "parallel": "∥", "mid": "∣",
     "{": "{", "}": "}", "|": "|", "%": "%", "_": "_", "#": "#",
     "&": "&", "$": "$",
 }
@@ -129,19 +133,55 @@ def _fraction_html(numerator: str, denominator: str) -> str:
     )
 
 
-def _parse_argument(source: str, index: int) -> tuple[str, int]:
+def _parse_argument(source: str, index: int, *, radical_context: bool = False) -> tuple[str, int]:
     while index < len(source) and source[index].isspace():
         index += 1
     if index >= len(source):
         return "", index
     if source[index] == "{":
         inner, end = _extract_group(source, index)
-        return _parse_latex(inner), end
+        return _parse_latex(inner, radical_context=radical_context), end
+    if source[index] == "\\":
+        command, cmd_end = _read_command(source, index)
+        if command == "bullet" and radical_context:
+            return "·", cmd_end
+    return _parse_atom(source, index)
     return _parse_atom(source, index)
 
 
 def _parse_command(source: str, index: int) -> tuple[str, int]:
     command, j = _read_command(source, index)
+
+    if command == "begin":
+        env_name, end = _extract_group(source, j)
+        env = env_name.strip()
+        end_tag = f"\\end{{{env}}}"
+        close_idx = source.find(end_tag, end)
+        if env == "cases" and close_idx != -1:
+            inner = source[end:close_idx]
+            rows_html: list[str] = []
+            for raw_row in re.split(r"\\\\", inner):
+                row_str = raw_row.strip()
+                if not row_str:
+                    continue
+                cols = [_parse_latex(col.strip()) for col in row_str.split("&")]
+                cells_html = "".join(
+                    f'<span style="display:table-cell;text-align:left;padding:1px 12px 1px 0;white-space:nowrap;">{c}</span>'
+                    if idx == 0
+                    else f'<span style="display:table-cell;text-align:left;padding:1px 0;white-space:nowrap;">{c}</span>'
+                    for idx, c in enumerate(cols)
+                )
+                rows_html.append(f'<span style="display:table-row;">{cells_html}</span>')
+            brace_size = f"{max(2.0, 1.35 * max(1, len(rows_html))):.2f}em"
+            cases_html = (
+                '<span style="display:inline-flex;align-items:center;vertical-align:middle;margin:2px 4px;">'
+                f'<span style="font-size:{brace_size};line-height:1;font-weight:300;margin-right:4px;'
+                'font-family:Cambria,\'Times New Roman\',Georgia,serif;">&#123;</span>'
+                '<span style="display:inline-table;border-collapse:collapse;text-align:left;line-height:1.5;">'
+                f'{"".join(rows_html)}'
+                '</span></span>'
+            )
+            return cases_html, close_idx + len(end_tag)
 
     if command in {"frac", "dfrac", "tfrac"}:
         numerator, j = _parse_argument(source, j)
@@ -167,6 +207,20 @@ def _parse_command(source: str, index: int) -> tuple[str, int]:
         raw = raw.replace(r"\%", "%").replace(r"\AA", "Å").replace(r"\circ", "°").replace(r"\_", "_")
         return html.escape(raw, quote=False), end
 
+    if command == "operatorname":
+        if j < len(source) and source[j] == "*":
+            j += 1
+        op_name, end = _parse_argument(source, j)
+        return f'<span style="font-style:normal;">{op_name}</span>', end
+
+    if command == "tag":
+        starred = j < len(source) and source[j] == "*"
+        if starred:
+            j += 1
+        label, end = _parse_argument(source, j)
+        rendered = label if starred else f"({label})"
+        return f' <span style="margin-left:12px;color:#5a6b65;">{rendered}</span>', end
+
     if command == "xrightarrow":
         label, end = _parse_argument(source, j)
         return f' <span style="white-space:nowrap;">—({label})→</span> ', end
@@ -188,11 +242,17 @@ def _parse_command(source: str, index: int) -> tuple[str, int]:
         "vec": ('<span style="text-decoration:overline;">', '</span>'),
         "hat": ('<span style="text-decoration:overline;">', '</span>'),
         "bar": ('<span style="text-decoration:overline;">', '</span>'),
+        "dot": ('', '&#775;'),
+        "ddot": ('', '&#776;'),
+        "tilde": ('', '&#771;'),
     }
     if command in wrappers:
         content, end = _parse_argument(source, j)
         before, after = wrappers[command]
         return before + content + after, end
+
+    if command in {" ", "\t", "\n", ",", ";", ":"}:
+        return " ", j
 
     if command in _IGNORED_MATH_COMMANDS:
         if command in {"quad", "qquad", "enspace", "enskip"}:
@@ -206,8 +266,12 @@ def _parse_command(source: str, index: int) -> tuple[str, int]:
     if command in _MATH_OPERATORS:
         return f'<span style="font-style:normal;">{_MATH_OPERATORS[command]}</span>', j
 
-    # Preserve unknown commands instead of silently dropping scientific notation.
-    return html.escape("\\" + command, quote=False), j
+    # Preserve unknown commands instead of silently dropping scientific notation,
+    # and keep a space before any following group so the command never glues onto variables.
+    unknown_html = html.escape("\\" + command, quote=False)
+    if j < len(source) and source[j] == "{":
+        unknown_html += " "
+    return unknown_html, j
 
 
 def _parse_atom(source: str, index: int) -> tuple[str, int]:
@@ -222,17 +286,48 @@ def _parse_atom(source: str, index: int) -> tuple[str, int]:
     return html.escape(char, quote=False), index + 1
 
 
-def _parse_latex(source: str) -> str:
+def _is_chemical_radical_base(prefix: str) -> bool:
+    """Return True when prefix ends with a chemical species token rather than a math variable."""
+    if not prefix or prefix[-1].isspace():
+        return False
+    return bool(
+        re.search(
+            r'(?:\\(?:mathrm|text)\{[A-Za-z0-9_{}]*[A-Z][A-Za-z0-9_{}]*\}|[A-Z][A-Za-z0-9]*(?:_(?:\d+|\{[^{}]+\}))*|\))$',
+            prefix,
+        )
+    )
+
+
+def _is_inline_chemical_radical_bullet(source: str, index: int, cmd_end: int) -> bool:
+    """Distinguish inline chemical radical dots (e.g. HO\\bullet) from math \\bullet."""
+    if index > 0 and _is_chemical_radical_base(source[:index]):
+        return True
+    if index == 0 or source[index - 1].isspace() or source[index - 1] in "(+=[":
+        if source[cmd_end:].startswith(("{", r"\mathrm{", r"\text{")):
+            return True
+    return False
+
+
+def _parse_latex(source: str, *, radical_context: bool = False) -> str:
     out: list[str] = []
     i = 0
     while i < len(source):
         char = source[i]
         if char in "^_":
-            argument, end = _parse_argument(source, i + 1)
+            is_radical_sup = char == "^" and _is_chemical_radical_base(source[:i])
+            argument, end = _parse_argument(source, i + 1, radical_context=is_radical_sup)
             tag = "sup" if char == "^" else "sub"
             out.append(f'<{tag} style="font-size:.72em;line-height:0;">{argument}</{tag}>')
             i = max(end, i + 1)
             continue
+        if char == "\\":
+            command, cmd_end = _read_command(source, i)
+            if command == "bullet" and (
+                radical_context or _is_inline_chemical_radical_bullet(source, i, cmd_end)
+            ):
+                out.append("·")
+                i = cmd_end
+                continue
         atom, end = _parse_atom(source, i)
         out.append(atom)
         i = max(end, i + 1)
@@ -250,6 +345,37 @@ def format_math_latex(tex: str) -> str:
 def _consume_command_expression(source: str, index: int) -> int:
     """Find the end of a bare fraction/root command for inline equation recovery."""
     command, j = _read_command(source, index)
+    if command == "begin":
+        env_name, end = _extract_group(source, j)
+        env = env_name.strip()
+        end_tag = f"\\end{{{env}}}"
+        close_idx = source.find(end_tag, end)
+        if env == "cases" and close_idx != -1:
+            inner = source[end:close_idx]
+            rows_html: list[str] = []
+            for raw_row in re.split(r"\\\\", inner):
+                row_str = raw_row.strip()
+                if not row_str:
+                    continue
+                cols = [_parse_latex(col.strip()) for col in row_str.split("&")]
+                cells_html = "".join(
+                    f'<span style="display:table-cell;text-align:left;padding:1px 12px 1px 0;white-space:nowrap;">{c}</span>'
+                    if idx == 0
+                    else f'<span style="display:table-cell;text-align:left;padding:1px 0;white-space:nowrap;">{c}</span>'
+                    for idx, c in enumerate(cols)
+                )
+                rows_html.append(f'<span style="display:table-row;">{cells_html}</span>')
+            brace_size = f"{max(2.0, 1.35 * max(1, len(rows_html))):.2f}em"
+            cases_html = (
+                '<span style="display:inline-flex;align-items:center;vertical-align:middle;margin:2px 4px;">'
+                f'<span style="font-size:{brace_size};line-height:1;font-weight:300;margin-right:4px;'
+                'font-family:Cambria,\'Times New Roman\',Georgia,serif;">&#123;</span>'
+                '<span style="display:inline-table;border-collapse:collapse;text-align:left;line-height:1.5;">'
+                f'{"".join(rows_html)}'
+                '</span></span>'
+            )
+            return cases_html, close_idx + len(end_tag)
+
     if command in {"frac", "dfrac", "tfrac"}:
         _, j = _extract_group(source, j)
         _, j = _extract_group(source, j)
@@ -283,6 +409,135 @@ def _is_bare_math_line(line: str) -> bool:
         return False
     lhs = r'(?:[A-Za-z\u0370-\u03FF][A-Za-z0-9\u0370-\u03FF_{}^*]*\s*(?:=|≈|≃|≤|≥)\s*)?'
     return bool(re.match(r'^\s*' + lhs + r'\\', value))
+
+
+def format_scientific_symbols(text: str) -> str:
+    """Format plain-text chemical formulas, ion valences, unit exponents, and
+    selected kinetic symbols into HTML <sub>/<sup> tags while preserving
+    existing HTML tags, <code>/<sub>/<sup> blocks, and math tokens."""
+    if not text:
+        return text
+
+    protected: list[str] = []
+
+    def _protect(m: re.Match) -> str:
+        protected.append(m.group(0))
+        return f"__SCI_PROT_{len(protected) - 1}__"
+
+    # Protect code blocks, existing sub/sup, HTML tags, DOIs, and math tokens.
+    s = re.sub(
+        r'<code\b[^>]*>.*?</code>|<sub\b[^>]*>.*?</sub>|<sup\b[^>]*>.*?</sup>|<[^>]+>|10\.\d{4,9}/[^\s<>"\'()]+|__MATH_TOKEN_\d+__',
+        _protect,
+        text,
+        flags=re.DOTALL | re.IGNORECASE,
+    )
+
+    # 1. Bracketed or plain ion charges: [Fe3+], [Fe(OH)(H2O)5]2+, Fe3+, OH−, SO42-
+    #    Do not match H-bond (hyphen followed by letter) or ranges.
+    #    Use (?<![A-Za-z0-9]) instead of \b so Chinese-adjacent tokens like 监测Fe3+浓度 match.
+    s = re.sub(
+        r'(\]|(?<![A-Za-z0-9])[A-Z][a-z]?(?:\([^)]+\)\d*)*)(\d*[+−-])(?![A-Za-z0-9])',
+        lambda m: f"{m.group(1)}<sup>{m.group(2)}</sup>",
+        s,
+    )
+
+    # 2. Chemical formulas (including decimal stoichiometry & confirmed O16/O18 isotopes):
+    #    (a) Confirmed oxygen isotope pattern: SrTi (O16 0 . 67 O18 0 . 33 ) 3 -> SrTi(<sup>16</sup>O<sub>0.67</sub><sup>18</sup>O<sub>0.33</sub>)<sub>3</sub>
+    s = re.sub(
+        r'SrTi\s*\(\s*O16\s+(\d+)\s*\.\s*(\d+)\s+O18\s+(\d+)\s*\.\s*(\d+)\s*\)\s*(\d+)',
+        r'SrTi(<sup>16</sup>O<sub>\1.\2</sub><sup>18</sup>O<sub>\3.\4</sub>)<sub>\5</sub>',
+        s,
+    )
+    #    (b) Closing paren followed by count: (H2O)5 -> (H2O)<sub>5</sub>
+    s = re.sub(r'(\))(\d+(?:\.\d+)?)(?![A-Za-z0-9])', r'\1<sub>\2</sub>', s)
+    #    (c) Space-separated decimal stoichiometry in multi-element formulas: Ba0.77 Ca0.23 TiO3 -> Ba0.77Ca0.23TiO3
+    s = re.sub(
+        r'(?<![A-Za-z])([A-Z][a-z]?\d+\.\d+)\s+(?=[A-Z][a-z]?)',
+        r'\1',
+        s,
+    )
+    #    (d) Multi-element or element+digit+element formulas (supports decimal stoichiometry):
+    #        Require at least two element-like segments so Figure 3 / Fig. 3 / C1 / 2024 are untouched.
+    s = re.sub(
+        r'(?<![A-Za-z0-9])((?:[A-Z][a-z]?(?:\d+(?:\.\d+)?)?){2,})(?![A-Za-z0-9])',
+        lambda m: re.sub(r'([A-Za-z])(\d+(?:\.\d+)?)', r'\1<sub>\2</sub>', m.group(1)),
+        s,
+    )
+    #    (e) Common homonuclear diatomic/triatomic molecules: H2, O2, N2, Cl2, Br2, I2, F2, O3
+    s = re.sub(r'(?<![A-Za-z0-9])(H|O|N|Cl|Br|I|F)(2|3)(?![A-Za-z0-9])', r'\1<sub>\2</sub>', s)
+
+    # 3. Kinetic / electrochemical / electro-optic subscripted symbols: kobs, kapp, r51
+    s = re.sub(r'(?<![A-Za-z0-9])k(obs|app)(?![A-Za-z0-9])', r'k<sub>\1</sub>', s)
+    s = re.sub(r'(?<![A-Za-z0-9])r(51)(?![A-Za-z0-9])', r'r<sub>\1</sub>', s)
+
+    # 4. Unit exponents: cm−2, cm-2, cm−1, cm2, cm3, s−1, mV dec−1, mA cm−2, etc.
+    s = re.sub(
+        r'(?<![A-Za-z])(cm|mm|nm|μm|um|mA|mV|mol|min|sec|m|s|h|g|L|K)([−-]?\d+)(?![A-Za-z0-9])',
+        r'\1<sup>\2</sup>',
+        s,
+    )
+
+    for idx, tok in enumerate(protected):
+        s = s.replace(f"__SCI_PROT_{idx}__", tok)
+    return s
+
+
+RENDERER_VERSION = "render_wechat-v4"
+
+
+_CHINESE_CHAR = r'[\u4e00-\u9fff]'
+_CHINESE_PUNCT = r'[，。；：！？、（）《》【】“”‘’]'
+
+
+def _clean_inline_typography(text: str) -> str:
+    """Remove accidental ASCII spaces between Chinese chars/punctuation and
+    residual LaTeX spacing backslashes (e.g. '4.75\\ pm' -> '4.75 pm'),
+    while preserving HTML tags, <code>/<pre>, URLs, and math tokens."""
+    protected_re = re.compile(
+        r'(<(?:code|pre)\b[^>]*>.*?</(?:code|pre)>|<[^>]+>|__MATH_TOKEN_\d+__|https?://[^\s<>"\']+)',
+        re.DOTALL | re.IGNORECASE,
+    )
+    parts = protected_re.split(text)
+    for idx in range(0, len(parts), 2):
+        seg = parts[idx]
+        if not seg:
+            continue
+        # Clean residual LaTeX spacing escapes like "4.75\ pm" or "1\ ppm"
+        seg = re.sub(r'(?<![\\A-Za-z])\\[ \t]+', ' ', seg)
+        # Clean extra spaces inside numeric citation brackets: [ 10, 11 ] -> [10, 11], [ 13 ] -> [13]
+        seg = re.sub(
+            r'\[\s*(\d+(?:\s*[-–,]\s*\d+)*)\s*\]',
+            lambda m: "[" + re.sub(r'\s*,\s*', ', ', m.group(1).strip()) + "]",
+            seg,
+        )
+        # Remove accidental ASCII spaces/tabs between Chinese characters
+        seg = re.sub(rf'(?<={_CHINESE_CHAR})[ \t]+(?={_CHINESE_CHAR})', '', seg)
+        # Remove accidental ASCII spaces/tabs between Chinese char and Chinese punctuation
+        seg = re.sub(rf'(?<={_CHINESE_CHAR})[ \t]+(?={_CHINESE_PUNCT})', '', seg)
+        seg = re.sub(rf'(?<={_CHINESE_PUNCT})[ \t]+(?={_CHINESE_CHAR})', '', seg)
+        parts[idx] = seg
+    return ''.join(parts)
+
+
+def _normalize_figure_caption(cap: str) -> tuple[str | None, str]:
+    """Extract a single canonical figure label ('图 N', 'Figure N', or 'Fig. N')
+    and strip duplicate leading prefixes without splitting on decimal points."""
+    text = cap.strip()
+    m = re.match(r'^(图\s*\d+|Figure\s*\d+|Fig\.?\s*\d+)\s*(?:[｜|：:]\s*|(?:\.\s+|\s+))(.*)$', text, re.DOTALL | re.IGNORECASE)
+    if not m:
+        return None, text
+    raw_label = re.sub(r'\s+', ' ', m.group(1).strip())
+    rest = m.group(2).strip()
+    dup_prefix_re = re.compile(
+        r'^(?:图\s*\d+|(?:Figure|Fig\.?)\s*\d+)\s*(?:[｜|：:.、]\s*|\s+)',
+        re.IGNORECASE,
+    )
+    while rest:
+        m_dup = dup_prefix_re.match(rest)
+        if not m_dup:
+            break
+        rest = rest[m_dup.end():].strip()
+    return raw_label, rest
 
 
 def inline(text: str) -> str:
@@ -323,7 +578,11 @@ def inline(text: str) -> str:
     s = re.sub(r'\x60([^\x60]+)\x60', r'<code style="background:#f3f4f4;padding:2px 4px;border-radius:3px;font-family:Consolas,monospace;">\1</code>', s)
     s = re.sub(r'\*\*([^*]+?)\*\*[:：]', r'<strong>\1：</strong>', s)
     s = re.sub(r'\*\*(.+?)\*\*', r'<strong>\1</strong>', s)
-    s = re.sub(r'(?<!\*)\*([^*]+)\*(?!\*)', r'<em>\1</em>', s)
+    s = re.sub(
+        r'(?<![A-Za-z0-9\u0370-\u03FF*])\*(?!\s)([^*\n\u4e00-\u9fff]+?)(?<!\s)\*(?![A-Za-z0-9\u0370-\u03FF*])',
+        r'<em>\1</em>',
+        s,
+    )
     s = re.sub(r'\[([^\]]+)\]\((https?://[^\s)]+)\)', r'<a href="\2" style="color:#1677a8;text-decoration:none;">\1</a>', s)
 
     def render_img_match(m):
@@ -338,6 +597,9 @@ def inline(text: str) -> str:
         return img_tag
 
     s = re.sub(r'!\[([^\]]*)\]\(([^)]+)\)', render_img_match, s)
+
+    s = _clean_inline_typography(s)
+    s = format_scientific_symbols(s)
 
     # Restore protected formula HTML after Markdown emphasis parsing.
     for idx, token in enumerate(math_tokens):
@@ -384,7 +646,8 @@ def render(md: str, metadata: dict | None = None, collections_config: str | Path
 
         # Byline box (撰文 / 审核 / 编辑)
         if (line.startswith('撰文：') or line.startswith('文 /') or line.startswith('整理：') or line.startswith('编译：')) and ('审核' in line or '编辑' in line or '校订' in line):
-            out.append(f'<section style="{STYLE["byline_box"]}">{inline(line)}</section>')
+            byline_text = re.sub(r'(?<!^)\s*(?=(?:审核|编辑|校订)[：:])', '\u3000', line)
+            out.append(f'<section style="{STYLE["byline_box"]}">{inline(byline_text)}</section>')
             i += 1
             continue
 
@@ -520,16 +783,12 @@ def render(md: str, metadata: dict | None = None, collections_config: str | Path
                 img_src = u if u.startswith(('http://', 'https://', '//')) else ''
                 img_p = f'<p style="text-align:center;margin:22px 0 6px 0;"><img data-src="{img_src}" src="{img_src}" style="max-width:100%;height:auto;display:block;margin:0 auto;border-radius:6px;box-shadow:0 2px 6px rgba(0,0,0,0.06);"/></p>'
                 if cap:
-                    m_title = re.match(r'^(图\s*\d+\s*[｜|]\s*[^。.]+?[。.]\s*)(.*)$', cap, re.DOTALL)
-                    if m_title:
-                        title_part = m_title.group(1).strip()
-                        desc_part = m_title.group(2).strip()
-                        cap_inner = (
-                            f'<div style="font-size:14px;font-weight:700;color:#1e293b;line-height:1.55;margin-bottom:6px;">{inline(title_part)}</div>'
-                            f'<div style="font-size:13px;line-height:1.7;color:#475569;text-align:justify;text-justify:inter-ideograph;">{inline(desc_part)}</div>'
-                        )
+                    fig_label, fig_body = _normalize_figure_caption(cap)
+                    if fig_label is not None:
+                        body_html_part = f' {inline(fig_body)}' if fig_body else ''
+                        cap_inner = f'<p style="margin:0;font-size:13px;line-height:1.7;color:#475569;text-align:justify;text-justify:inter-ideograph;"><strong style="color:#1e293b;">{inline(fig_label)}</strong>{body_html_part}</p>'
                     else:
-                        cap_inner = f'<div style="font-size:13px;line-height:1.7;color:#475569;text-align:justify;text-justify:inter-ideograph;">{inline(cap)}</div>'
+                        cap_inner = f'<p style="margin:0;font-size:13px;line-height:1.7;color:#475569;text-align:justify;text-justify:inter-ideograph;">{inline(cap)}</p>'
                     cap_p = f'<div style="max-width:100%;margin:0 auto 22px auto;padding:10px 14px;background:#f8fafc;border-radius:6px;border:1px solid #e2e8f0;box-sizing:border-box;">{cap_inner}</div>'
                     out.append(img_p + cap_p)
                 else:

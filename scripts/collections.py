@@ -30,11 +30,44 @@ def load_collection_config(config_path: str | Path | None = None) -> dict:
 
 
 def resolve_collection(account_key: str, pillar_id: str,
-                       config_path: str | Path | None = None) -> tuple[dict, dict, dict]:
+                       config_path: str | Path | None = None,
+                       strategy_plan_path: str | Path | None = None) -> tuple[dict, dict, dict]:
     config = load_collection_config(config_path)
     account = config["accounts"].get(account_key)
     if not account:
         raise CollectionConfigError(f"Unknown collection account key: {account_key}")
+
+    if str(pillar_id).startswith("custom:"):
+        try:
+            from .weekly_topic_plan import WEEKLY_TOPIC_PLAN_PATH, load_effective_strategy
+        except ImportError:
+            from weekly_topic_plan import WEEKLY_TOPIC_PLAN_PATH, load_effective_strategy
+        plan_file = Path(strategy_plan_path) if strategy_plan_path else WEEKLY_TOPIC_PLAN_PATH
+        strat = load_effective_strategy(account_key, plan_path=plan_file)
+        matched = next((ct for ct in strat.get("custom_topics", []) if ct.get("topic_id") == pillar_id), None)
+        if not matched or not isinstance(matched.get("collection"), dict):
+            raise CollectionConfigError(
+                f"No collection mapping for account={account_key!r}, pillar_id={pillar_id!r}"
+            )
+        collection = dict(matched["collection"])
+        if collection.get("footer_enabled", True):
+            url = collection.get("url", "")
+            parts = urlsplit(url)
+            query = parse_qs(parts.query)
+            if (parts.scheme != "https" or parts.hostname != "mp.weixin.qq.com" or
+                    parts.path != "/mp/appmsgalbum" or not query.get("__biz") or
+                    not query.get("album_id")):
+                raise CollectionConfigError(
+                    f"Collection URL is not a valid public WeChat album URL: {pillar_id}"
+                )
+            if query["__biz"][0] != account.get("biz_id"):
+                raise CollectionConfigError(
+                    f"Collection belongs to a different Official Account: {account_key}/{pillar_id}"
+                )
+            if "token" in query or "access_token" in query:
+                raise CollectionConfigError("Collection URLs must not contain access tokens")
+        return config, account, collection
+
     collection = account.get("collections", {}).get(pillar_id)
     if not collection:
         raise CollectionConfigError(
@@ -75,10 +108,24 @@ def resolve_profile_card_path(account_key: str,
 
 
 def build_collection_link_footer(account_key: str, pillar_id: str,
-                                 config_path: str | Path | None = None) -> tuple[str, dict]:
-    _, account, collection = resolve_collection(account_key, pillar_id, config_path)
+                                 config_path: str | Path | None = None,
+                                 strategy_plan_path: str | Path | None = None) -> tuple[str, dict]:
+    _, account, collection = resolve_collection(account_key, pillar_id, config_path, strategy_plan_path=strategy_plan_path)
+    if collection.get("footer_enabled") is False:
+        return "", {
+            "account_key": account_key,
+            "account_display_name": account.get("display_name"),
+            "pillar_id": pillar_id,
+            "collection_name": collection["name"],
+            "collection_url": collection.get("url", ""),
+            "account_biz_id": account["biz_id"],
+            "native_album_membership": "NOT_PERFORMED",
+            "collection_link_only": False,
+            "footer_enabled": False,
+        }
     album_url = html.escape(collection["url"], quote=True)
     collection_name = html.escape(collection["name"])
+    link_label = html.escape(collection["footer_text"]) if collection.get("footer_text") else f"查看「{collection_name}」合集 →"
     footer = (
         '<section data-wechat-collection-footer="1" style="margin:30px 0 18px;padding:16px 14px;'
         'border-top:1px solid #e6ebe8;border-bottom:1px solid #e6ebe8;'
@@ -86,7 +133,7 @@ def build_collection_link_footer(account_key: str, pillar_id: str,
         '<p style="margin:0 0 6px;color:#68736e;font-size:13px;">继续阅读本专题</p>'
         f'<p style="margin:0;"><a href="{album_url}" '
         'style="color:#18785f;text-decoration:none;font-size:15px;font-weight:600;">'
-        f'查看「{collection_name}」合集 →</a></p>'
+        f'{link_label}</a></p>'
         '</section>'
     )
     return footer, {
@@ -96,6 +143,8 @@ def build_collection_link_footer(account_key: str, pillar_id: str,
         "collection_name": collection["name"],
         "collection_url": collection["url"],
         "account_biz_id": account["biz_id"],
+        "native_album_membership": "NOT_PERFORMED",
+        "collection_link_only": True,
     }
 
 
@@ -133,7 +182,7 @@ def build_publication_footer(account_key: str, pillar_id: str,
 
 def ensure_publication_footer(article_html: str, account_key: str, pillar_id: str,
                               config_path: str | Path | None = None) -> tuple[str, dict]:
-    """Add only missing footer pieces; reject duplicates or cross-account markup."""
+    """Add the account-specific reading link/profile card; this does NOT add native album membership."""
     link_html, details = build_collection_link_footer(account_key, pillar_id, config_path)
     card_html, card_path = load_native_profile_card(account_key, config_path)
     _, account, collection = resolve_collection(account_key, pillar_id, config_path)
@@ -200,5 +249,8 @@ def ensure_publication_footer(article_html: str, account_key: str, pillar_id: st
         "album_link_present_before": album_count == 1,
         "profile_card_present_before": card_count == 1,
         "footer_completed": True,
+        "collection_link_footer_completed": True,
+        "native_album_membership": "NOT_PERFORMED",
+        "collection_link_only": True,
     })
     return article_html, details

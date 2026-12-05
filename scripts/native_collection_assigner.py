@@ -1,0 +1,851 @@
+"""Fail-closed native WeChat album selection for already-saved multi-article drafts.
+
+The module deliberately automates only the authenticated editor UI. It does not
+invent or call undocumented album-assignment endpoints and never publishes.
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import sys
+import time
+from pathlib import Path
+from urllib.parse import urlencode, urlsplit, parse_qs
+
+PROJECT_ROOT = Path(__file__).resolve().parents[1]
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
+try:
+    from .common import ROOT, read_json
+    from .collections import resolve_collection
+    from .delivery_safety import DraftDeliveryLedger
+    from .wechat_api import load_account
+except ImportError:
+    from scripts.common import ROOT, read_json
+    from scripts.collections import resolve_collection
+    from scripts.delivery_safety import DraftDeliveryLedger
+    from scripts.wechat_api import load_account
+
+
+class NativeCollectionAssignmentError(RuntimeError):
+    """The editor did not expose an unambiguous, verifiable collection action."""
+
+
+def normalize_text(value: str | None) -> str:
+    return re.sub(r"\s+", " ", str(value or "")).strip()
+
+
+_TAIL_COLLECTION_RE = re.compile(r"查看「([^」]+)」合集")
+
+
+def extract_tail_collection_name(text: str | None) -> str | None:
+    """Extract the unique collection name from the article's tail link, or None if missing/ambiguous."""
+    if not text:
+        return None
+    matches = {normalize_text(m.group(1)) for m in _TAIL_COLLECTION_RE.finditer(text) if normalize_text(m.group(1))}
+    if len(matches) == 1:
+        return next(iter(matches))
+    return None
+
+
+def decide_collection_action(target_name: str | None, current_name: str | None) -> str:
+    """Decide whether to ALREADY_ASSIGNED, ASSIGN, CORRECT, or SKIPPED_NO_EXACT_TARGET."""
+    target = normalize_text(target_name)
+    if not target:
+        return "SKIPPED_NO_EXACT_TARGET"
+    current = normalize_text(current_name)
+    if current == target:
+        return "ALREADY_ASSIGNED"
+    if not current or current in {"未添加", "无", "未选择"}:
+        return "ASSIGN"
+    return "CORRECT"
+
+
+def album_id_from_url(value: str) -> str:
+    parts = urlsplit(value or "")
+    if parts.scheme != "https" or parts.hostname != "mp.weixin.qq.com" or parts.path != "/mp/appmsgalbum":
+        raise NativeCollectionAssignmentError("Configured collection URL is not a WeChat public album URL.")
+    query = parse_qs(parts.query)
+    album_ids = query.get("album_id", [])
+    if len(album_ids) != 1 or not album_ids[0].strip():
+        raise NativeCollectionAssignmentError("Configured collection URL must contain exactly one album_id.")
+    return album_ids[0].strip()
+
+
+def _read_session_token(page) -> str:
+    """Read a current session token from the official page URL or its links."""
+    value = page.evaluate("""() => {
+      const current = new URL(location.href).searchParams.get("token");
+      if (current && /^\\d+$/.test(current)) return current;
+      for (const link of document.querySelectorAll('a[href*="token="]')) {
+        try {
+          const target = new URL(link.href, location.href);
+          const token = target.searchParams.get("token");
+          if (target.origin === location.origin && token && /^\\d+$/.test(token)) return token;
+        } catch (_) {}
+      }
+      return "";
+    }""")
+    return str(value or "").strip()
+
+
+def build_editor_url(appmsgid: str, token: str) -> str:
+    if not str(appmsgid).isdigit() or not str(token).isdigit():
+        raise NativeCollectionAssignmentError("A numeric saved appmsgid and current numeric session token are required.")
+    query = urlencode({
+        "t": "media/appmsg_edit",
+        "action": "edit",
+        "type": "77",
+        "appmsgid": str(appmsgid),
+        "isMul": "1",
+        "replaceScene": "0",
+        "isSend": "0",
+        "isFreePublish": "0",
+        "token": str(token),
+        "lang": "zh_CN",
+    })
+    return "https://mp.weixin.qq.com/cgi-bin/appmsg?" + query
+
+
+def build_collection_targets(account_key: str, articles: list[dict]) -> list[dict]:
+    targets: list[dict] = []
+    for index, article in enumerate(articles, 1):
+        title = normalize_text(article.get("title"))
+        pillar_id = normalize_text(article.get("pillar_id"))
+        if not title or not pillar_id:
+            raise NativeCollectionAssignmentError(f"Article {index} has no exact title or pillar_id.")
+        _, _, collection = resolve_collection(account_key, pillar_id)
+        if collection.get("native_assign_enabled") is False:
+            continue
+        album_id = collection.get("album_id") or album_id_from_url(collection.get("url", ""))
+        targets.append({
+            "slot": index,
+            "title": title,
+            "pillar_id": pillar_id,
+            "collection_name": normalize_text(collection.get("name")),
+            "collection_url": collection["url"],
+            "album_id": album_id,
+        })
+    return targets
+
+
+def _one_visible(page, selector: str, label: str):
+    if not isinstance(selector, str) or not selector.strip():
+        raise NativeCollectionAssignmentError(f"Local browser config is missing selectors.{label}.")
+    locator = page.locator(selector)
+    count = locator.count()
+    if count != 1:
+        raise NativeCollectionAssignmentError(
+            f"selectors.{label} must match exactly one element; matched={count}."
+        )
+    if not locator.is_visible() or not locator.is_enabled():
+        raise NativeCollectionAssignmentError(f"selectors.{label} is not visible and enabled.")
+    return locator
+
+
+def _read_locator(locator) -> str:
+    return normalize_text(locator.evaluate(
+        "(el) => ((el.tagName === 'INPUT' || el.tagName === 'TEXTAREA') ? el.value : (el.innerText || el.textContent || ''))"
+    ))
+
+
+def _current_article(page, selectors: dict, target: dict) -> None:
+    item_selector = selectors.get("collection_article_item", "")
+    if not item_selector:
+        raise NativeCollectionAssignmentError(
+            "Local browser config is missing selectors.collection_article_item."
+        )
+    matches = page.locator(item_selector).filter(has_text=target["title"])
+    count = matches.count()
+    if count != 1:
+        raise NativeCollectionAssignmentError(
+            f"Article navigation for slot {target['slot']} must match exactly one row; matched={count}."
+        )
+    if not matches.is_visible() or not matches.is_enabled():
+        raise NativeCollectionAssignmentError(f"Article navigation is not visible for slot {target['slot']}.")
+    matches.click(timeout=8000)
+    title_selector = selectors.get("title", "")
+    page.locator(title_selector).wait_for(state="visible", timeout=10000)
+    _one_visible(page, title_selector, "title")
+    page.wait_for_function(
+        r"""({selector, expected}) => {
+          const nodes = [...document.querySelectorAll(selector)];
+          if (nodes.length !== 1) return false;
+          const el = nodes[0];
+          const value = ("value" in el ? el.value : (el.innerText || el.textContent || ""));
+          return String(value).replace(/\s+/g, " ").trim() === expected;
+        }""",
+        arg={"selector": title_selector, "expected": target["title"]},
+        timeout=10000,
+    )
+    title = _read_locator(_one_visible(page, title_selector, "title"))
+    if title != target["title"]:
+        raise NativeCollectionAssignmentError(
+            f"Article switch mismatch: expected {target['title']!r}, editor shows {title!r}."
+        )
+
+
+def _read_selected_collection(page, selectors: dict) -> str:
+    locator = _one_visible(page, selectors.get("collection_selected", ""), "collection_selected")
+    return _read_locator(locator)
+
+
+def _find_visible_collection_matches(
+    page,
+    option_selector: str,
+    expected: str,
+    *,
+    timeout_ms: int = 6000,
+) -> list:
+    """Poll for visible option elements matching expected text without hanging on hidden DOM siblings."""
+    deadline = time.monotonic() + max(0.2, timeout_ms / 1000.0)
+    while True:
+        candidates = page.locator(option_selector).filter(has_text=expected)
+        exact_matches = [
+            candidate
+            for candidate in candidates.all()
+            if candidate.is_visible() and normalize_text(_read_locator(candidate)) == expected
+        ]
+        if exact_matches:
+            return exact_matches
+        if time.monotonic() >= deadline:
+            return []
+        page.wait_for_timeout(150)
+
+
+def _select_one_collection(page, selectors: dict, target: dict, unassigned_text: str) -> None:
+    selected = _read_selected_collection(page, selectors)
+    expected = target["collection_name"]
+    if selected == expected:
+        return
+    if selected != unassigned_text:
+        raise NativeCollectionAssignmentError(
+            f"Slot {target['slot']} already has a different or ambiguous collection value {selected!r}; "
+            "the automation will not replace it."
+        )
+
+    open_selector = selectors.get("collection_open", "")
+    search_selector = selectors.get("collection_search", "")
+    if not search_selector:
+        raise NativeCollectionAssignmentError("Local browser config is missing selectors.collection_search.")
+    option_selector = selectors.get("collection_option", "")
+    if not option_selector:
+        raise NativeCollectionAssignmentError("Local browser config is missing selectors.collection_option.")
+
+    _one_visible(page, open_selector, "collection_open").click(timeout=8000)
+    page.locator(search_selector).wait_for(state="visible", timeout=10000)
+    search = _one_visible(page, search_selector, "collection_search")
+    search.fill(expected, timeout=8000)
+
+    exact_matches = _find_visible_collection_matches(page, option_selector, expected, timeout_ms=6000)
+    if not exact_matches:
+        # WeChat's Vue dropdown occasionally leaves options hidden after a fast fill or closes
+        # during animation; re-trigger input or re-open the picker once before failing.
+        if search.is_visible():
+            search.click(timeout=3000)
+            search.fill("", timeout=3000)
+            if hasattr(search, "type"):
+                search.type(expected, delay=25)
+            else:
+                search.fill(expected, timeout=8000)
+        else:
+            _one_visible(page, open_selector, "collection_open").click(timeout=8000)
+            page.locator(search_selector).wait_for(state="visible", timeout=10000)
+            search = _one_visible(page, search_selector, "collection_search")
+            search.fill(expected, timeout=8000)
+        exact_matches = _find_visible_collection_matches(page, option_selector, expected, timeout_ms=6000)
+
+    if len(exact_matches) != 1:
+        raise NativeCollectionAssignmentError(
+            f"Collection option {expected!r} must match exactly one visible result; matched={len(exact_matches)}."
+        )
+    exact_matches[0].click(timeout=8000)
+    confirm_selector = selectors.get("collection_confirm", "")
+    if not confirm_selector:
+        raise NativeCollectionAssignmentError("Local browser config is missing selectors.collection_confirm.")
+    page.locator(confirm_selector).wait_for(state="visible", timeout=10000)
+    _one_visible(page, confirm_selector, "collection_confirm").click(timeout=8000)
+    selected_selector = selectors.get("collection_selected", "")
+    if not selected_selector:
+        raise NativeCollectionAssignmentError("Local browser config is missing selectors.collection_selected.")
+    page.wait_for_function(
+        """({selector, expected}) => {
+          const nodes = [...document.querySelectorAll(selector)];
+          if (nodes.length !== 1) return false;
+          const el = nodes[0];
+          const value = ("value" in el ? el.value : (el.innerText || el.textContent || ""));
+          return String(value).replace(/\\s+/g, " ").trim() === expected;
+        }""",
+        arg={"selector": selected_selector, "expected": expected},
+        timeout=10000,
+    )
+    observed = _read_selected_collection(page, selectors)
+    if observed != expected:
+        raise NativeCollectionAssignmentError(
+            f"Collection selector read-back mismatch for slot {target['slot']}: "
+            f"expected {expected!r}, observed {observed!r}."
+        )
+
+
+def _open_collection_settings(page, selectors: dict, target: dict) -> None:
+    """Follow the confirmed UI path: Next -> More Settings -> Collection."""
+    configured_next = str(selectors.get("collection_next_step") or "").strip()
+    configured_more = str(selectors.get("more_settings") or "").strip()
+    if bool(configured_next) != bool(configured_more):
+        raise NativeCollectionAssignmentError(
+            "Configure both collection_next_step and more_settings selectors, or leave both blank "
+            "to use the confirmed WeChat labels."
+        )
+    next_selector = configured_next or ':text-is("下一步")'
+    more_selector = configured_more or ':text-is("更多设置")'
+    page.locator(next_selector).wait_for(state="visible", timeout=10000)
+    next_step = _one_visible(page, next_selector, "collection_next_step")
+    next_step.click(timeout=8000)
+    page.locator(more_selector).wait_for(state="visible", timeout=10000)
+    more_settings = _one_visible(page, more_selector, "more_settings")
+    more_settings.click(timeout=8000)
+    collection_selector = selectors.get("collection_open", "")
+    if not collection_selector:
+        raise NativeCollectionAssignmentError("Local browser config is missing selectors.collection_open.")
+    picker = page.locator(collection_selector)
+    picker.wait_for(state="visible", timeout=10000)
+    _one_visible(page, collection_selector, "collection_open")
+
+
+def _capture_collection_diagnostic(page, *, account_key: str, appmsgid: str, error: Exception) -> str | None:
+    """Keep local-only screenshot and DOM evidence for a failed UI transition."""
+    try:
+        from datetime import datetime
+        diagnostic_dir = ROOT / "data" / "runtime" / "collection_diagnostics"
+        diagnostic_dir.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now().astimezone().strftime("%Y%m%dT%H%M%S")
+        stem = f"{account_key}_{appmsgid}_{stamp}"
+        screenshot = diagnostic_dir / f"{stem}.png"
+        page.screenshot(path=str(screenshot), full_page=True)
+        (diagnostic_dir / f"{stem}.html").write_text(page.content(), encoding="utf-8")
+        (diagnostic_dir / f"{stem}.error.txt").write_text(
+            f"{type(error).__name__}: {error}\nURL: {page.url}\n", encoding="utf-8"
+        )
+        return str(screenshot)
+    except Exception:
+        return None
+
+
+def _verify_account(page, selectors: dict, expected_name: str) -> None:
+    if "/cgi-bin/appmsg" in str(getattr(page, "url", "")):
+        return
+    selector = selectors.get("account_name", "")
+    if not selector:
+        raise NativeCollectionAssignmentError(
+            "Local browser config is missing selectors.account_name; account identity must be checked."
+        )
+    observed = _read_locator(_one_visible(page, selector, "account_name"))
+    if observed != normalize_text(expected_name):
+        raise NativeCollectionAssignmentError(
+            f"Authenticated account mismatch: expected {expected_name!r}, observed {observed!r}."
+        )
+
+
+def assign_native_collections_on_page(
+    page,
+    *,
+    account_key: str,
+    account_display_name: str,
+    appmsgid: str,
+    token: str,
+    targets: list[dict],
+    browser_config_path: str | Path | None = None,
+) -> dict:
+    """Assign each saved article through the live editor, save, then reload/read back."""
+    config_path = Path(browser_config_path) if browser_config_path else ROOT / "config" / "browser.json"
+    if not config_path.is_absolute():
+        config_path = ROOT / config_path
+    if not config_path.is_file():
+        raise NativeCollectionAssignmentError(
+            f"Native assignment requires local {config_path}; copy config/browser.example.json and inspect the live editor."
+        )
+    config = read_json(config_path)
+    selectors = config.get("selectors", {})
+    required = (
+        "account_name", "title", "collection_article_item", "collection_open",
+        "collection_search", "collection_option", "collection_confirm", "collection_selected",
+        "save_draft",
+    )
+    missing = [key for key in required if not selectors.get(key)]
+    if missing:
+        raise NativeCollectionAssignmentError(
+            "Native collection UI selectors are not configured: " + ", ".join(f"selectors.{key}" for key in missing)
+        )
+    if "collection_unassigned_text" not in config:
+        raise NativeCollectionAssignmentError("collection_unassigned_text must be configured from the live editor.")
+    unassigned_text = normalize_text(config.get("collection_unassigned_text"))
+
+    editor_url = build_editor_url(appmsgid, token)
+    page.goto(editor_url, wait_until="domcontentloaded", timeout=45000)
+    page.wait_for_timeout(1200)
+    opened = parse_qs(urlsplit(page.url).query).get("appmsgid", [""])[0]
+    if opened != str(appmsgid):
+        raise NativeCollectionAssignmentError(
+            f"WeChat did not open the requested saved draft (expected appmsgid={appmsgid}, observed={opened!r})."
+        )
+    _verify_account(page, selectors, account_display_name)
+
+    def _dismiss_education_dialog() -> None:
+        try:
+            edu_close = page.locator(".education-dialog__body .weui-desktop-dialog__close-btn, .education-dialog__body button:has-text('知道了')")
+            if edu_close.count() > 0 and edu_close.first.is_visible():
+                edu_close.first.click(timeout=3000)
+                page.wait_for_timeout(500)
+        except Exception:
+            pass
+
+    _dismiss_education_dialog()
+
+    # Each article follows the confirmed UI path. Already-correct assignments remain idempotent.
+    slot_errors: list[str] = []
+    for batch_attempt in range(2):
+        slot_errors = []
+        transient_retry = False
+        for target in targets:
+            try:
+                _current_article(page, selectors, target)
+                selected = _read_selected_collection(page, selectors)
+                expected = target["collection_name"]
+                if selected == expected:
+                    continue
+                _select_one_collection(page, selectors, target, unassigned_text)
+            except Exception as exc:
+                is_transient = (not isinstance(exc, NativeCollectionAssignmentError)) or ("matched=0." in str(exc))
+                if batch_attempt == 0 and is_transient:
+                    transient_retry = True
+                    break
+                screenshot = _capture_collection_diagnostic(
+                    page, account_key=account_key, appmsgid=str(appmsgid), error=exc
+                )
+                msg = f"slot={target.get('slot')}: {exc}"
+                if screenshot:
+                    msg += f" (screenshot: {screenshot})"
+                slot_errors.append(msg)
+                # Do not navigate to another article while a failed picker/dialog may still
+                # cover the editor. Abort the batch before any further UI interaction.
+                break
+        if not transient_retry:
+            break
+        page.goto(editor_url, wait_until="domcontentloaded", timeout=45000)
+        page.wait_for_timeout(1200)
+        _verify_account(page, selectors, account_display_name)
+        _dismiss_education_dialog()
+
+    if slot_errors:
+        raise NativeCollectionAssignmentError(
+            "Native collection assignment failed before save: " + " | ".join(slot_errors)
+        )
+
+    markers = config.get("save_success_markers", [])
+    if not isinstance(markers, list) or not markers or not all(isinstance(x, str) and x.strip() for x in markers):
+        raise NativeCollectionAssignmentError(
+            "save_success_markers must contain text observed after a successful draft save."
+        )
+    before = page.locator("body").inner_text()
+    visible_before = [marker for marker in markers if marker in before]
+    if visible_before:
+        raise NativeCollectionAssignmentError(
+            "A save-success marker was already visible before saving; refusing to treat a stale notice as confirmation."
+        )
+    save_button = _one_visible(page, selectors.get("save_draft", ""), "save_draft")
+    save_button.click(timeout=8000)
+    page.wait_for_function(
+        "(markers) => markers.some(marker => (document.body?.innerText || '').includes(marker))",
+        arg=markers,
+        timeout=int(config.get("save_timeout_ms", 20000)),
+    )
+
+    # Re-open the persisted editor state. A toast alone is not sufficient evidence.
+    page.goto(editor_url, wait_until="domcontentloaded", timeout=45000)
+    page.wait_for_timeout(1200)
+    opened = parse_qs(urlsplit(page.url).query).get("appmsgid", [""])[0]
+    if opened != str(appmsgid):
+        raise NativeCollectionAssignmentError("Saved draft could not be reopened for collection read-back.")
+    _verify_account(page, selectors, account_display_name)
+    verified = []
+    for target in targets:
+        _current_article(page, selectors, target)
+        observed = _read_selected_collection(page, selectors)
+        if observed != target["collection_name"]:
+            raise NativeCollectionAssignmentError(
+                f"Persisted collection read-back failed for slot {target['slot']}: "
+                f"expected {target['collection_name']!r}, observed {observed!r}."
+            )
+        verified.append({
+            "slot": target["slot"],
+            "title": target["title"],
+            "pillar_id": target["pillar_id"],
+            "album_id": target["album_id"],
+            "collection_name": target["collection_name"],
+            "status": "DRAFT_SELECTION_VERIFIED",
+        })
+    return {
+        "collection_state": "DRAFT_SELECTION_VERIFIED",
+        "native_album_membership": "PENDING_PUBLICATION",
+        "verification_scope": "SAVED_DRAFT_EDITOR_READBACK",
+        "targets": verified,
+        "note": (
+            "The native collection selection was saved in the draft editor and read back after reopening. "
+            "Public album visibility still depends on later publication and is not claimed here."
+        ),
+    }
+
+
+def _targets_from_record(record: dict) -> list[dict]:
+    targets = record.get("collection_targets") or record.get("details", {}).get("collection_targets") or []
+    titles = record.get("details", {}).get("titles", [])
+    pillar_ids = record.get("details", {}).get("pillar_ids", [])
+    normalized = []
+    for index, item in enumerate(targets):
+        target = dict(item)
+        if not target.get("title") and index < len(titles):
+            target["title"] = titles[index]
+        if not target.get("pillar_id") and index < len(pillar_ids):
+            target["pillar_id"] = pillar_ids[index]
+        # Always re-resolve against the current account-scoped local mapping. A stale or
+        # manually edited ledger must never redirect an article to an unrelated album.
+        _, account, collection = resolve_collection(record["account_key"], target.get("pillar_id", ""))
+        album_id = album_id_from_url(collection["url"])
+        if target.get("collection_name") and target["collection_name"] != collection["name"]:
+            raise NativeCollectionAssignmentError("Saved ledger collection name no longer matches the current pillar mapping.")
+        if target.get("album_id") and str(target["album_id"]) != album_id:
+            raise NativeCollectionAssignmentError("Saved ledger album_id no longer matches the current pillar mapping.")
+        target["collection_name"] = collection["name"]
+        target["collection_url"] = collection["url"]
+        target["album_id"] = album_id
+        target.setdefault("slot", index + 1)
+        normalized.append(target)
+    if not normalized and titles and pillar_ids and len(titles) == len(pillar_ids):
+        for index, (title, pillar_id) in enumerate(zip(titles, pillar_ids), 1):
+            _, _, collection = resolve_collection(record["account_key"], pillar_id)
+            normalized.append({
+                "slot": index, "title": title, "pillar_id": pillar_id,
+                "collection_name": collection["name"], "collection_url": collection["url"],
+                "album_id": album_id_from_url(collection["url"]),
+            })
+    if not normalized:
+        raise NativeCollectionAssignmentError("Delivery ledger has no complete title/pillar targets for this saved draft.")
+    return normalized
+
+
+def inspect_saved_draft(account_key: str, appmsgid: str, *, headed: bool = False,
+                       hold_open: bool = False,
+                       accounts_config: Path | None = None) -> int:
+    """Read-only inspection of the actual saved multi-article editor and its visible controls."""
+    context = None
+    try:
+        account = load_account(account_key, accounts_config)
+        profile = Path(account.get("profile_dir") or f"data/browser-profiles/{account_key}")
+        if not profile.is_absolute():
+            profile = ROOT / profile
+        if not profile.is_dir():
+            raise NativeCollectionAssignmentError(
+                f"Persistent Edge profile does not exist: {profile}. "
+                "Inspection will not create or replace a browser profile."
+            )
+        from playwright.sync_api import sync_playwright
+        from scripts.browser_control import (
+            page_probe, classify_auth_state, _read_configured_account_identity,
+        )
+
+        browser_config_path = ROOT / "config" / "browser.json"
+        if not browser_config_path.is_file():
+            raise NativeCollectionAssignmentError(
+                f"Browser config is missing: {browser_config_path}"
+            )
+        browser_config = read_json(browser_config_path)
+        selectors = browser_config.get("selectors", {})
+        account_selector = selectors.get("account_name", "")
+        expected_account = str(account.get("display_name") or "").strip()
+        if not expected_account or not account_selector:
+            raise NativeCollectionAssignmentError(
+                "Cannot positively verify the configured account identity; inspection is blocked."
+            )
+
+        with sync_playwright() as pw:
+            context = pw.chromium.launch_persistent_context(
+                str(profile), channel="msedge", headless=not headed,
+                viewport={"width": 1440, "height": 1000},
+                args=["--no-first-run", "--disable-background-networking"],
+            )
+            page = context.pages[0] if context.pages else context.new_page()
+            page.goto("https://mp.weixin.qq.com/", wait_until="domcontentloaded", timeout=45000)
+            page.wait_for_timeout(1500)
+            observed_account, identity_error = _read_configured_account_identity(
+                page, account_selector
+            )
+            auth_state, auth_reason = classify_auth_state(
+                page_probe(page),
+                expected_account=expected_account,
+                observed_account=observed_account,
+            )
+            if auth_state != "authenticated":
+                raise NativeCollectionAssignmentError(
+                    f"Existing Edge profile is not positively authenticated for {account_key} "
+                    f"(reason={identity_error or auth_reason}). No QR/login window was opened, "
+                    "and the profile was not cleared or recreated."
+                )
+            token = _read_session_token(page)
+            if not token:
+                raise NativeCollectionAssignmentError(
+                    "The authenticated homepage did not expose a session token in its URL or links. "
+                    "This does not prove the session expired; inspection stopped without opening QR/login."
+                )
+            editor_url = build_editor_url(appmsgid, token)
+            page.goto(editor_url, wait_until="domcontentloaded", timeout=45000)
+            page.wait_for_timeout(1500)
+            opened = parse_qs(urlsplit(page.url).query).get("appmsgid", [""])[0]
+            if opened != str(appmsgid):
+                raise NativeCollectionAssignmentError("The requested saved multi-article draft did not open.")
+            _verify_account(page, selectors, expected_account)
+
+            def capture_visible_controls() -> dict:
+                return page.evaluate(r"""() => {
+                  const visible = e => !!(e.offsetWidth || e.offsetHeight || e.getClientRects().length);
+                  const describe = e => {
+                    const attrs = {};
+                    for (const name of ['id','role','type','name','placeholder','aria-label','title',
+                                        'data-testid','data-role','contenteditable','aria-selected',
+                                        'aria-checked']) {
+                      const value = e.getAttribute(name);
+                      if (value) attrs[name] = value.slice(0,120);
+                    }
+                    const classes = typeof e.className === 'string' ? e.className.trim().split(/\s+/).slice(0,5) : [];
+                    const selector = e.id ? '#' + CSS.escape(e.id)
+                      : e.getAttribute('data-testid') ? '[data-testid="' + CSS.escape(e.getAttribute('data-testid')) + '"]'
+                      : classes.length ? e.tagName.toLowerCase() + classes.map(x => '.' + CSS.escape(x)).join('')
+                      : e.tagName.toLowerCase();
+                    let count = 0;
+                    try { count = document.querySelectorAll(selector).length; } catch (_) {}
+                    return {
+                      tag:e.tagName.toLowerCase(), selector, selector_match_count:count,
+                      text:(e.innerText || e.getAttribute('aria-label') || e.getAttribute('placeholder') || '').trim().slice(0,100),
+                      attributes:attrs
+                    };
+                  };
+                  const nodes = [...document.querySelectorAll(
+                    'button,[role=button],input,textarea,[role=tab],[role=option],[contenteditable=true],li,[aria-selected],[aria-checked]'
+                  )].filter(visible);
+                  const sanitizedUrl = location.origin + location.pathname
+                    + (new URL(location.href).searchParams.has('appmsgid')
+                        ? '?appmsgid=' + encodeURIComponent(new URL(location.href).searchParams.get('appmsgid'))
+                        : '');
+                  return {
+                    url:sanitizedUrl,
+                    title:document.title,
+                    candidates:nodes.slice(0,220).map(describe),
+                    frames:[...document.querySelectorAll('iframe')].map(e => ({
+                      id:e.id||null,title:e.title||null,name:e.name||null
+                    }))
+                  };
+                }""")
+
+            before_picker = capture_visible_controls()
+            after_picker = None
+            if hold_open:
+                if not headed:
+                    raise NativeCollectionAssignmentError("--hold-open requires --headed.")
+                if not sys.stdin.isatty():
+                    raise NativeCollectionAssignmentError(
+                        "--hold-open requires an interactive PowerShell terminal."
+                    )
+                print(
+                    "READ-ONLY INSPECTION: the existing saved draft is open in Edge. "
+                    "In that window, open the collection picker for an existing article. "
+                    "Do NOT select a collection, click Confirm, or click Save. "
+                    "Return here and press Enter to capture the visible controls.",
+                    flush=True,
+                )
+                input()
+                page.wait_for_timeout(500)
+                after_picker = capture_visible_controls()
+
+            print(json.dumps({
+                "status": "saved_draft_editor_inspection_only",
+                "account": account_key,
+                "appmsgid": str(appmsgid),
+                "before_picker": before_picker,
+                "after_picker": after_picker,
+                "instruction": (
+                    "Use only candidates with selector_match_count=1 and verify each against the live page. "
+                    "The inspector did not select a collection, confirm a choice, change article content, "
+                    "save the draft, publish, or mass-send."
+                ),
+            }, ensure_ascii=False, indent=2))
+            return 0
+    except Exception as exc:
+        print(json.dumps({
+            "status": "saved_draft_inspection_failed",
+            "account": account_key,
+            "appmsgid": str(appmsgid),
+            "error_type": type(exc).__name__,
+            "message": str(exc)[:600],
+            "note": "Inspection is read-only; no draft save, publication or mass-send was attempted.",
+        }, ensure_ascii=False, indent=2), file=sys.stderr)
+        return 2
+    finally:
+        if context is not None:
+            try:
+                context.close()
+            except Exception:
+                pass
+
+
+def run_repair(account_key: str, appmsgid: str, *, headed: bool = False,
+               accounts_config: Path | None = None, browser_config: Path | None = None,
+               ledger_path: Path | None = None) -> int:
+    ledger = DraftDeliveryLedger(ledger_path or ROOT / "data/runtime/draft_delivery_ledger.json")
+    try:
+        found = ledger.find_by_appmsgid(account_key, appmsgid)
+        if not found:
+            raise NativeCollectionAssignmentError(
+                "No delivery-ledger record matches this account and appmsgid; do not guess which articles to assign."
+            )
+        key, record = found["key"], found["record"]
+        if record.get("state") in {"SUBMITTING", "OUTCOME_UNKNOWN"}:
+            raise NativeCollectionAssignmentError(
+                f"Draft state is {record.get('state')}; reconcile draft creation before collection assignment."
+            )
+        targets = _targets_from_record(record)
+        account = load_account(account_key, accounts_config)
+        profile = Path(account.get("profile_dir") or f"data/browser-profiles/{account_key}")
+        if not profile.is_absolute():
+            profile = ROOT / profile
+        if not profile.is_dir():
+            raise NativeCollectionAssignmentError(
+                f"Persistent Edge profile does not exist: {profile}. "
+                "Collection repair will not create or replace a browser profile."
+            )
+        from playwright.sync_api import sync_playwright
+        from scripts.browser_control import (
+            page_probe, classify_auth_state, _read_configured_account_identity,
+        )
+
+        browser_config_path = Path(browser_config) if browser_config else ROOT / "config/browser.json"
+        if not browser_config_path.is_absolute():
+            browser_config_path = ROOT / browser_config_path
+        if not browser_config_path.is_file():
+            raise NativeCollectionAssignmentError(
+                f"Browser config is missing: {browser_config_path}"
+            )
+        browser_cfg = read_json(browser_config_path)
+        selectors = browser_cfg.get("selectors", {})
+        account_selector = selectors.get("account_name", "")
+        expected_account = str(account.get("display_name") or "").strip()
+        if not expected_account or not account_selector:
+            raise NativeCollectionAssignmentError(
+                "Cannot positively verify the configured account identity; collection repair is blocked."
+            )
+
+        with sync_playwright() as pw:
+            context = pw.chromium.launch_persistent_context(
+                str(profile), channel="msedge", headless=not headed,
+                viewport={"width": 1440, "height": 1000},
+                args=["--no-first-run", "--disable-background-networking"],
+            )
+            try:
+                page = context.pages[0] if context.pages else context.new_page()
+                page.goto("https://mp.weixin.qq.com/", wait_until="domcontentloaded", timeout=45000)
+                page.wait_for_timeout(1500)
+                observed_account, identity_error = _read_configured_account_identity(
+                    page, account_selector
+                )
+                auth_state, auth_reason = classify_auth_state(
+                    page_probe(page),
+                    expected_account=expected_account,
+                    observed_account=observed_account,
+                )
+                if auth_state != "authenticated":
+                    raise NativeCollectionAssignmentError(
+                        f"Existing Edge profile is not positively authenticated for {account_key} "
+                        f"(reason={identity_error or auth_reason}). No QR/login window was opened, "
+                        "and the profile was not cleared or recreated."
+                    )
+                token = _read_session_token(page)
+                if not token:
+                    raise NativeCollectionAssignmentError(
+                        "The authenticated homepage did not expose a session token in its URL or same-origin links. "
+                        "This does not prove the session expired; collection repair stopped without opening QR/login."
+                    )
+                result = assign_native_collections_on_page(
+                    page, account_key=account_key, account_display_name=expected_account,
+                    appmsgid=appmsgid, token=token, targets=targets,
+                    browser_config_path=browser_config_path,
+                )
+            finally:
+                context.close()
+        ledger.transition(
+            key, "COLLECTION_CONFIGURED", **result,
+            collection_targets=result["targets"],
+            delivery_state="DRAFT_CREATED_COLLECTION_CONFIGURED",
+        )
+        print(json.dumps({
+            "status": "DRAFT_SELECTION_VERIFIED",
+            "account": account_key,
+            "appmsgid": str(appmsgid),
+            "verification_scope": result["verification_scope"],
+            "native_album_membership": result["native_album_membership"],
+            "targets": result["targets"],
+            "note": result["note"],
+        }, ensure_ascii=False, indent=2))
+        return 0
+    except Exception as exc:
+        try:
+            if "key" in locals():
+                ledger.transition(
+                    key, "COLLECTION_PENDING",
+                    collection_state="NATIVE_ASSIGNMENT_PENDING",
+                    collection_error=f"{type(exc).__name__}: {str(exc)[:500]}",
+                    delivery_state="DRAFT_CREATED_COLLECTION_PENDING",
+                )
+        except Exception:
+            pass
+        print(json.dumps({
+            "status": "NATIVE_ASSIGNMENT_PENDING",
+            "account": account_key,
+            "appmsgid": str(appmsgid),
+            "error_type": type(exc).__name__,
+            "message": str(exc)[:600],
+            "note": "The saved draft is preserved. No duplicate draft, publication or mass-send was attempted.",
+        }, ensure_ascii=False, indent=2), file=sys.stderr)
+        return 2
+
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Inspect, assign and verify native WeChat collections on saved drafts.")
+    parser.add_argument("action", choices=("inspect", "assign"), nargs="?", default="assign")
+    parser.add_argument("--account", required=True)
+    parser.add_argument("--appmsgid", required=True)
+    parser.add_argument("--accounts-config", type=Path)
+    parser.add_argument("--browser-config", type=Path, default=ROOT / "config/browser.json")
+    parser.add_argument("--ledger", type=Path, default=ROOT / "data/runtime/draft_delivery_ledger.json")
+    parser.add_argument("--headed", action="store_true", help="Open Edge visibly; this does not bypass QR/2FA.")
+    parser.add_argument(
+        "--hold-open", action="store_true",
+        help="For read-only inspect: keep the headed saved editor open while you reveal the collection picker, then press Enter to capture its DOM.",
+    )
+    args = parser.parse_args()
+    if args.action == "inspect":
+        return inspect_saved_draft(
+            args.account, args.appmsgid, headed=args.headed, hold_open=args.hold_open,
+            accounts_config=args.accounts_config,
+        )
+    if args.hold_open:
+        parser.error("--hold-open is available only with the inspect action.")
+    return run_repair(
+        args.account, args.appmsgid, headed=args.headed,
+        accounts_config=args.accounts_config, browser_config=args.browser_config,
+        ledger_path=args.ledger,
+    )
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

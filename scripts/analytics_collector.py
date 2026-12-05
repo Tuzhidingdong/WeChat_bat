@@ -89,44 +89,88 @@ def get_ingested_article_keys() -> set[str]:
     return seen
 
 
+def _compute_real_reward(
+    reads: int | None,
+    finish_rate: float | None,
+    shares: int | None,
+    new_followers: int | None,
+) -> tuple[float | None, list[str], list[str]]:
+    """Compute normalized reward strictly from available real metrics (no fabrication)."""
+    parts: list[tuple[str, float, float]] = []
+    missing: list[str] = []
+    if reads is not None:
+        parts.append(("reads", 0.25, min(max(reads, 0) / 2000.0, 1.0)))
+    else:
+        missing.append("reads")
+    if finish_rate is not None:
+        parts.append(("finish_rate", 0.35, min(max(finish_rate, 0.0) / 0.50, 1.0)))
+    else:
+        missing.append("finish_rate")
+    if shares is not None:
+        parts.append(("shares", 0.25, min(max(shares, 0) / 50.0, 1.0)))
+    else:
+        missing.append("shares")
+    if new_followers is not None:
+        parts.append(("new_followers", 0.15, min(max(new_followers, 0) / 20.0, 1.0)))
+    else:
+        missing.append("new_followers")
+
+    if reads is None or not parts:
+        return None, [p[0] for p in parts], missing
+    total_w = sum(w for _, w, _ in parts)
+    reward = sum((w / total_w) * val for _, w, val in parts)
+    return round(reward, 4), [p[0] for p in parts], missing
+
+
 def ingest_performance_record(
     article_title: str,
     domain_tag: str,
     angle_tag: str,
     headline_syntax: str,
     sentiment_archetype: str,
-    reads: int,
-    finish_rate: float,
-    shares: int,
-    new_followers: int,
+    reads: int | None,
+    finish_rate: float | None,
+    shares: int | None,
+    new_followers: int | None,
     account_name: str = "guoke_lowcarbon",
     taxonomy_pillar_id: str = "global_tech_news",
     force_update: bool = False,
+    article_id: str | None = None,
+    slot: int = 1,
+    state_path: Path | None = None,
 ) -> dict:
-    """Ingests a single article's performance metrics and updates UCB weights."""
-    ANALYTICS_DIR.mkdir(parents=True, exist_ok=True)
-    dedup_key = f"{account_name}::{article_title}"
-    seen_keys = get_ingested_article_keys()
-    if not force_update and dedup_key in seen_keys:
-        print(f"  [Analytics Skip] Already ingested: {dedup_key[:50]}...")
-        return {"status": "already_ingested", "title": article_title}
-
-    # Normalized score between 0.0 and 1.0
-    r_reads = min(max(reads, 0) / 2000.0, 1.0)
-    r_finish = min(max(finish_rate, 0.0) / 0.50, 1.0)
-    r_shares = min(max(shares, 0) / 50.0, 1.0)
-    r_foll = min(max(new_followers, 0) / 20.0, 1.0)
-
-    composite_reward = (
-        0.25 * r_reads
-        + 0.35 * r_finish
-        + 0.25 * r_shares
-        + 0.15 * r_foll
+    """Ingests a single article's real performance metrics and updates topic_learning_state.json."""
+    from scripts.weekly_topic_plan import (
+        TOPIC_LEARNING_STATE_PATH,
+        migrate_learning_state_from_taxonomy,
+        save_learning_state,
     )
+
+    ANALYTICS_DIR.mkdir(parents=True, exist_ok=True)
+    target_state_path = state_path or TOPIC_LEARNING_STATE_PATH
+    state = migrate_learning_state_from_taxonomy(TAXONOMY_FILE, target_state_path)
+    articles_map = state.setdefault("articles", {})
+
+    stable_key = (
+        f"{account_name}::{article_id}::{slot}"
+        if article_id
+        else f"{account_name}::{article_title}"
+    )
+    prev = articles_map.get(stable_key)
+    if not force_update and prev is not None and prev.get("reads") == reads and prev.get("shares") == shares:
+        return {"status": "already_ingested", "title": article_title, "article_key": stable_key}
+
+    composite_reward, used_metrics, missing_metrics = _compute_real_reward(
+        reads, finish_rate, shares, new_followers
+    )
+    is_update = prev is not None
 
     record = {
         "timestamp": datetime.now().isoformat(),
         "account": account_name,
+        "article_key": stable_key,
+        "article_id": article_id,
+        "slot": slot,
         "title": article_title,
         "taxonomy_pillar_id": taxonomy_pillar_id,
         "tags": {
@@ -137,41 +181,45 @@ def ingest_performance_record(
         },
         "metrics": {
             "reads": reads,
-            "finish_rate": round(finish_rate, 4),
+            "finish_rate": round(finish_rate, 4) if finish_rate is not None else None,
             "shares": shares,
             "new_followers": new_followers,
         },
-        "composite_reward": round(composite_reward, 4),
+        "used_metrics": used_metrics,
+        "missing_metrics": missing_metrics,
+        "composite_reward": composite_reward,
+        "ucb_updated": False,
+        "snapshot_type": "update" if is_update else "new",
     }
 
     log_file = ANALYTICS_DIR / "performance_log.jsonl"
     with log_file.open("a", encoding="utf-8") as f:
         f.write(json.dumps(record, ensure_ascii=False) + "\n")
 
-    if TAXONOMY_FILE.exists():
-        tax = json.loads(TAXONOMY_FILE.read_text(encoding="utf-8"))
-        # 1. Update global tag_weights (backward compatibility)
-        global_w = tax.setdefault("tag_weights", {})
+    articles_map[stable_key] = {
+        "title": article_title,
+        "reads": reads,
+        "shares": shares,
+        "updated_at": record["timestamp"],
+    }
+
+    if composite_reward is not None and not is_update:
+        global_w = state.setdefault("tag_weights", {})
         update_tag_stats("domain_tags", domain_tag, composite_reward, global_w)
         update_tag_stats("angle_tags", angle_tag, composite_reward, global_w)
         update_tag_stats("headline_syntaxes", headline_syntax, composite_reward, global_w)
         update_tag_stats("sentiment_archetypes", sentiment_archetype, composite_reward, global_w)
 
-        # 2. Update account-specific UCB weights (Secondary Slot optimization)
-        acc_w = tax.setdefault("account_tag_weights", {}).setdefault(account_name, {})
+        acc_w = state.setdefault("account_tag_weights", {}).setdefault(account_name, {})
         if taxonomy_pillar_id and taxonomy_pillar_id != "literature_translation":
             update_tag_stats("pillars", taxonomy_pillar_id, composite_reward, acc_w)
         update_tag_stats("domain_tags", domain_tag, composite_reward, acc_w)
         update_tag_stats("angle_tags", angle_tag, composite_reward, acc_w)
         update_tag_stats("headline_syntaxes", headline_syntax, composite_reward, acc_w)
         update_tag_stats("sentiment_archetypes", sentiment_archetype, composite_reward, acc_w)
+        record["ucb_updated"] = True
 
-        TAXONOMY_FILE.write_text(json.dumps(tax, ensure_ascii=False, indent=2), encoding="utf-8")
-        print(
-            f"  [Analytics UCB Updated] [{account_name}] '{article_title[:28]}...' -> "
-            f"pillar={taxonomy_pillar_id}, domain='{domain_tag}', reward={composite_reward:.4f}"
-        )
-
+    save_learning_state(state, target_state_path)
     return record
 
 
@@ -310,16 +358,26 @@ def sync_wechat_backend_analytics(
                     title = (it.get("title") or "").strip()
                     if not title:
                         continue
-                    reads = int(it.get("read_num") or it.get("int_page_read_count") or it.get("read_user") or 0)
-                    shares = int(it.get("share_num") or it.get("share_count") or it.get("share_user") or 0)
-                    finish_rate = float(it.get("finish_rate") or it.get("complete_rate") or 0.42)
-                    if finish_rate > 1.0:
+                    reads_raw = it.get("read_num") or it.get("int_page_read_count") or it.get("read_user")
+                    shares_raw = it.get("share_num") or it.get("share_count") or it.get("share_user")
+                    finish_raw = it.get("finish_rate") or it.get("complete_rate")
+                    foll_raw = it.get("new_followers") or it.get("add_to_fav_num")
+
+                    reads = int(reads_raw) if reads_raw is not None else None
+                    shares = int(shares_raw) if shares_raw is not None else None
+                    finish_rate = float(finish_raw) if finish_raw is not None else None
+                    if finish_rate is not None and finish_rate > 1.0:
                         finish_rate = finish_rate / 100.0
-                    new_foll = int(it.get("add_to_fav_num") or it.get("ori_page_read_user") or max(1, reads // 80))
+                    new_foll = int(foll_raw) if foll_raw is not None else None
+
+                    article_id = str(it.get("msgid") or it.get("appmsgid") or it.get("aid") or "").strip()
+                    itemidx = it.get("itemidx") or it.get("idx") or 1
                     scraped_items.append({
+                        "article_id": article_id,
+                        "slot": int(itemidx) if str(itemidx).isdigit() else 1,
                         "title": title,
                         "reads": reads,
-                        "finish_rate": round(finish_rate, 4),
+                        "finish_rate": round(finish_rate, 4) if finish_rate is not None else None,
                         "shares": shares,
                         "new_followers": new_foll,
                         "source_endpoint": "appmsganalysis",
@@ -337,14 +395,20 @@ def sync_wechat_backend_analytics(
                                 title = (appmsg.get("title") or "").strip()
                                 if not title:
                                     continue
-                                reads = int(appmsg.get("read_num") or appmsg.get("read_cnt") or 0)
-                                shares = int(appmsg.get("share_num") or appmsg.get("like_num") or 0)
+                                reads_raw = appmsg.get("read_num") or appmsg.get("read_cnt")
+                                shares_raw = appmsg.get("share_num") or appmsg.get("like_num")
+                                reads = int(reads_raw) if reads_raw is not None else None
+                                shares = int(shares_raw) if shares_raw is not None else None
+                                article_id = str(appmsg.get("appmsgid") or appmsg.get("aid") or "").strip()
+                                itemidx = appmsg.get("itemidx") or 1
                                 scraped_items.append({
+                                    "article_id": article_id,
+                                    "slot": int(itemidx) if str(itemidx).isdigit() else 1,
                                     "title": title,
                                     "reads": reads,
-                                    "finish_rate": 0.44 if reads > 0 else 0.35,
+                                    "finish_rate": None,
                                     "shares": shares,
-                                    "new_followers": max(1, reads // 60) if reads > 0 else 0,
+                                    "new_followers": None,
                                     "source_endpoint": "appmsgpublish",
                                 })
                     except Exception:
@@ -382,6 +446,8 @@ def sync_wechat_backend_analytics(
             new_followers=item["new_followers"],
             account_name=account_name,
             taxonomy_pillar_id=t_pillar,
+            article_id=item.get("article_id"),
+            slot=item.get("slot", 1),
         )
         ingested_results.append(rec)
 
@@ -393,26 +459,82 @@ def sync_wechat_backend_analytics(
 
 
 def sync_all_accounts(lookback_days: int = 14) -> Dict[str, Any]:
-    """Runs weekly WeChat backend analytics sync for both accounts and generates next week's UCB plans."""
+    """Runs weekly WeChat backend analytics sync for both accounts and updates weekly_topic_plan.json."""
+    from scripts.weekly_topic_plan import update_weekly_topic_plan_automatic
+    import uuid
+
     ANALYTICS_DIR.mkdir(parents=True, exist_ok=True)
+    run_id = f"weekly_{datetime.now().strftime('%Y%m%dT%H%M%S')}_{uuid.uuid4().hex[:6]}"
     summary: Dict[str, Any] = {
+        "run_id": run_id,
         "sync_timestamp": datetime.now().isoformat(),
         "lookback_days": lookback_days,
         "accounts": {},
         "next_week_ucb_plans": {},
+        "plan_write": None,
+        "status": "FAILED",
     }
+    auto_updates: Dict[str, Dict[str, Any]] = {}
+    succeeded_accs = 0
+    total_valid_rewards = 0
     for acc_name in ["guoke_lowcarbon", "research_subscription"]:
-        records = sync_wechat_backend_analytics(account_name=acc_name, lookback_days=lookback_days)
-        summary["accounts"][acc_name] = {
-            "articles_synced": len(records),
-            "records": records,
-        }
-        plan = generate_daily_editorial_plan(account_key=acc_name)
-        summary["next_week_ucb_plans"][acc_name] = plan
+        try:
+            records = sync_wechat_backend_analytics(account_name=acc_name, lookback_days=lookback_days)
+            valid_rewards = sum(1 for r in records if r.get("composite_reward") is not None)
+            total_valid_rewards += valid_rewards
+            summary["accounts"][acc_name] = {
+                "status": "OK" if records else "NO_NEW_DATA",
+                "articles_synced": len(records),
+                "valid_rewards": valid_rewards,
+                "records": records,
+            }
+            plan = generate_daily_editorial_plan(account_key=acc_name)
+            summary["next_week_ucb_plans"][acc_name] = plan
+            slots_payload = {}
+            for slot_obj in plan.get("slots", []):
+                try:
+                    s_idx = int(slot_obj.get("slot", 0))
+                except (TypeError, ValueError):
+                    continue
+                if s_idx not in (2, 3, 4):
+                    continue
+                pillar_id = slot_obj.get("pillar_id")
+                if not pillar_id:
+                    continue
+                raw_score = slot_obj.get("ucb_score")
+                score_val = round(float(raw_score), 4) if raw_score is not None else 0.5
+                raw_samples = slot_obj.get("sample_count")
+                sample_val = int(raw_samples) if raw_samples is not None else 0
+                slots_payload[str(s_idx)] = [{
+                    "topic_id": pillar_id,
+                    "score": score_val,
+                    "rank": 1,
+                    "sample_count": sample_val,
+                    "evidence_status": "valid" if valid_rewards > 0 else "insufficient_data",
+                }]
+            if slots_payload:
+                auto_updates[acc_name] = {"slots": slots_payload}
+            succeeded_accs += 1
+        except Exception as exc:
+            summary["accounts"][acc_name] = {"status": "FAILED", "error": str(exc)}
+
+    plan_write = update_weekly_topic_plan_automatic(auto_updates)
+    summary["plan_write"] = plan_write
+
+    if plan_write.get("status") == "PLAN_WRITE_FAILED":
+        summary["status"] = "PLAN_WRITE_FAILED"
+    elif succeeded_accs == 0:
+        summary["status"] = "FAILED"
+    elif total_valid_rewards == 0:
+        summary["status"] = "NO_VALID_NEW_DATA"
+    elif succeeded_accs < 2:
+        summary["status"] = "PARTIAL_SUCCESS"
+    else:
+        summary["status"] = "SUCCESS"
 
     report_path = ANALYTICS_DIR / f"weekly_sync_{datetime.now().strftime('%Y%m%d')}.json"
     report_path.write_text(json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8")
-    print(f"\n[AnalyticsCollector] Weekly sync report saved to: {report_path}")
+    print(f"\n[AnalyticsCollector] Run={run_id} Status={summary['status']} Report={report_path}")
     return summary
 
 

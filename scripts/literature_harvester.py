@@ -333,9 +333,15 @@ class WebVpnDownloader:
         self.vpn_healthy: Optional[bool] = None
         self.consecutive_failures: int = 0
         self.max_failures_before_trip: int = 4
+        self.heartbeat_status_path: Path = (
+            Path(__file__).resolve().parent.parent / "data" / "runtime" / "vpn_heartbeat" / "status.json"
+        )
+        self.heartbeat_max_age_seconds: int = 360
+        self.active_cookie_file: Optional[Path] = None
 
     def _load_cookies(self) -> Dict[str, str]:
         cookie_dict: Dict[str, str] = {}
+        self.active_cookie_file = None
         for cp in WEBVPN_COOKIE_PATHS:
             if cp.exists():
                 try:
@@ -344,10 +350,49 @@ class WebVpnDownloader:
                         if c.get("domain") in ["libywn.ucas.ac.cn", ".ucas.ac.cn", "sep.ucas.ac.cn"]:
                             cookie_dict[c["name"]] = c["value"]
                     if cookie_dict:
+                        self.active_cookie_file = cp.resolve()
                         break
                 except Exception:
                     continue
         return cookie_dict
+
+    def _check_heartbeat_status(self) -> bool:
+        """Reuse fresh HEALTHY heartbeat status when cookie_file matches."""
+        from datetime import datetime, timezone
+
+        if not self.heartbeat_status_path.is_file():
+            return False
+        try:
+            payload = json.loads(self.heartbeat_status_path.read_text(encoding="utf-8"))
+        except Exception:
+            return False
+        if not isinstance(payload, dict) or payload.get("state") != "HEALTHY":
+            return False
+
+        checked_at_raw = payload.get("checked_at")
+        if not isinstance(checked_at_raw, str) or not checked_at_raw.strip():
+            return False
+        try:
+            checked_dt = datetime.fromisoformat(checked_at_raw.strip())
+            if checked_dt.tzinfo is None:
+                checked_dt = checked_dt.replace(tzinfo=timezone.utc)
+        except ValueError:
+            return False
+
+        age_seconds = (datetime.now(timezone.utc) - checked_dt).total_seconds()
+        if age_seconds < -5 or age_seconds > self.heartbeat_max_age_seconds:
+            return False
+
+        hb_cookie_raw = payload.get("cookie_file")
+        if not isinstance(hb_cookie_raw, str) or not hb_cookie_raw.strip() or self.active_cookie_file is None:
+            return False
+        try:
+            if Path(hb_cookie_raw).resolve() != self.active_cookie_file:
+                return False
+        except Exception:
+            return False
+
+        return True
 
     def _harvest_live_edge_token(self) -> bool:
         """Attempts to refresh WebVPN cookies from live Edge memory if session expired."""
@@ -442,6 +487,11 @@ class WebVpnDownloader:
         if self.vpn_healthy is True:
             return True
 
+        if self._check_heartbeat_status():
+            self.vpn_healthy = True
+            print("  [WebVPN] Reusing fresh HEALTHY heartbeat status (libywn.ucas.ac.cn).")
+            return True
+
         # Check WebVPN authentication endpoint
         try:
             r = self.session.get("https://libywn.ucas.ac.cn/api/authentication/getCurrentUser", timeout=12)
@@ -469,6 +519,23 @@ class WebVpnDownloader:
 
         print("  [WebVPN Circuit Breaker] WebVPN session inactive or unreachable -> Automatic OA Fallback armed.")
         self.vpn_healthy = False
+        return False
+
+    def _trip_auth_expired(self, reason: str) -> None:
+        self.vpn_healthy = False
+        print(f"      [WebVPN Auth Expired] {reason} -> Stopping WebVPN subscription attempts; OA channels remain active.")
+
+    def _is_webvpn_login_response(self, resp: requests.Response) -> bool:
+        final_url = (getattr(resp, "url", "") or "").lower()
+        if any(marker in final_url for marker in ("/login", "sep.ucas.ac.cn", "authserver", "wengine-auth")):
+            return True
+        content_type = (resp.headers.get("Content-Type") or "").lower() if hasattr(resp, "headers") and resp.headers else ""
+        if "text/html" in content_type or (resp.content and resp.content.lstrip().startswith(b"<")):
+            snippet = (resp.text[:4096] if hasattr(resp, "text") and resp.text else "").lower()
+            has_ucas = any(k in snippet for k in ("libywn.ucas.ac.cn", "sep.ucas.ac.cn", "统一身份认证", "wengine-auth"))
+            has_login = any(k in snippet for k in ("login", "登录", "password", "密码"))
+            if has_ucas and has_login:
+                return True
         return False
 
     def download_via_webvpn(self, doi: str) -> Optional[bytes]:
@@ -512,6 +579,29 @@ class WebVpnDownloader:
                 if r.status_code == 200 and r.content.startswith(b"%PDF-") and len(r.content) > 200_000:
                     self.consecutive_failures = 0
                     return r.content
+                if r.status_code == 401:
+                    self._trip_auth_expired("HTTP 401 Unauthorized")
+                    return None
+                if r.status_code == 403:
+                    try:
+                        auth_r = self.session.get(
+                            "https://libywn.ucas.ac.cn/api/authentication/getCurrentUser",
+                            timeout=12,
+                        )
+                        if auth_r.status_code == 200 and auth_r.json().get("success"):
+                            print("      [Tier 2 WebVPN] HTTP 403 from publisher (WebVPN session still active); skipping publisher.")
+                            continue
+                    except Exception:
+                        pass
+                    self._trip_auth_expired("HTTP 403 and getCurrentUser check failed")
+                    return None
+                if self._is_webvpn_login_response(r):
+                    self._trip_auth_expired("Redirected to WebVPN login page")
+                    return None
+                if r.status_code == 200:
+                    print(f"      [Tier 2 WebVPN] Non-PDF 200 response ({len(r.content)} bytes); skipping.")
+            except (requests.Timeout, requests.ConnectionError) as e:
+                print(f"      [Tier 2 WebVPN] Network error: {e}")
             except Exception as e:
                 print(f"      [Tier 2 WebVPN] Request warning: {e}")
 
@@ -828,6 +918,183 @@ class LiteratureHarvester:
                         continue
 
         raise RuntimeError(f"Failed to discover and download a fresh PDF for account '{account_key}'.")
+
+    def _fetch_doi_metadata(self, clean_doi: str) -> Dict[str, Any]:
+        """Fetch and strictly verify metadata for an exact DOI via OpenAlex / Crossref."""
+        norm_target = clean_doi.replace("https://doi.org/", "").strip().casefold()
+        if not norm_target:
+            raise ValueError("DOI must be a non-empty string.")
+
+        oa_headers = {"User-Agent": "WeChat-Automated-Publisher/3.1 (mailto:research@ucas.ac.cn)"}
+
+        # 1. Exact OpenAlex DOI lookup (never keyword search)
+        try:
+            r_oa = requests.get(
+                f"https://api.openalex.org/works/https://doi.org/{clean_doi}",
+                headers=oa_headers,
+                timeout=15,
+            )
+            if r_oa.status_code == 200:
+                w = r_oa.json()
+                ret_doi = str(w.get("doi") or "").replace("https://doi.org/", "").strip()
+                if ret_doi.casefold() != norm_target:
+                    raise RuntimeError(
+                        f"DOI metadata mismatch from OpenAlex: expected '{clean_doi}', got '{ret_doi}'."
+                    )
+                pub_date = w.get("publication_date") or str(w.get("publication_year") or 2025)
+                oa_url = ((w.get("open_access") or {}).get("oa_url") or "").strip()
+                src = (w.get("primary_location") or {}).get("source") or {}
+                journal = src.get("display_name") or "Nature Portfolio"
+                authors: List[str] = []
+                insts: List[str] = []
+                for auth in w.get("authorships", []):
+                    a_name = (auth.get("author") or {}).get("display_name")
+                    if a_name and a_name not in authors:
+                        authors.append(a_name)
+                    for inst in auth.get("institutions", []):
+                        i_name = inst.get("display_name")
+                        if i_name and i_name not in insts:
+                            insts.append(i_name)
+                return {
+                    "doi": ret_doi,
+                    "title": str(w.get("title") or "").strip() or clean_doi,
+                    "journal": journal,
+                    "publication_date": pub_date,
+                    "year": w.get("publication_year") or int(str(pub_date)[:4]),
+                    "cited_by_count": w.get("cited_by_count", 0),
+                    "oa_url": oa_url,
+                    "authors": authors[:8] if authors else ["Research Team"],
+                    "institutions": insts[:4] if insts else ["Chinese Academy of Sciences"],
+                }
+        except RuntimeError:
+            raise
+        except Exception:
+            pass
+
+        # 2. Exact Crossref DOI fallback
+        try:
+            r_cr = requests.get(
+                f"https://api.crossref.org/works/{clean_doi}",
+                headers=oa_headers,
+                timeout=15,
+            )
+            if r_cr.status_code == 200:
+                msg = (r_cr.json() or {}).get("message") or {}
+                ret_doi = str(msg.get("DOI") or "").strip()
+                if ret_doi.casefold() != norm_target:
+                    raise RuntimeError(
+                        f"DOI metadata mismatch from Crossref: expected '{clean_doi}', got '{ret_doi}'."
+                    )
+                titles = msg.get("title") or []
+                title = str(titles[0]).strip() if titles else clean_doi
+                containers = msg.get("container-title") or []
+                journal = str(containers[0]).strip() if containers else "Scientific Journal"
+                issued_parts = ((msg.get("issued") or {}).get("date-parts") or [[2025]])[0]
+                year = int(issued_parts[0]) if issued_parts else 2025
+                pub_date = "-".join(f"{int(p):02d}" if idx > 0 else str(int(p)) for idx, p in enumerate(issued_parts[:3]))
+                oa_url = ""
+                for lnk in msg.get("link") or []:
+                    if isinstance(lnk, dict) and "pdf" in str(lnk.get("content-type") or "").lower():
+                        oa_url = str(lnk.get("URL") or "").strip()
+                        if oa_url:
+                            break
+                authors = []
+                for auth in msg.get("author") or []:
+                    if isinstance(auth, dict):
+                        full = f"{auth.get('given', '')} {auth.get('family', '')}".strip()
+                        if full and full not in authors:
+                            authors.append(full)
+                return {
+                    "doi": ret_doi,
+                    "title": title,
+                    "journal": journal,
+                    "publication_date": pub_date or str(year),
+                    "year": year,
+                    "cited_by_count": int(msg.get("is-referenced-by-count") or 0),
+                    "oa_url": oa_url,
+                    "authors": authors[:8] if authors else ["Research Team"],
+                    "institutions": ["Chinese Academy of Sciences"],
+                }
+        except RuntimeError:
+            raise
+        except Exception:
+            pass
+
+        raise RuntimeError(f"Failed to fetch verified metadata for exact DOI '{clean_doi}'.")
+
+    def harvest_by_doi(
+        self,
+        doi: str,
+        *,
+        account_key: str = "research_subscription",
+        min_figures: int = 3,
+    ) -> Dict[str, Any]:
+        """Deterministically acquire, verify, and cache the exact paper for `doi`."""
+        clean_doi = (doi or "").replace("https://doi.org/", "").strip()
+        if not clean_doi:
+            raise ValueError("DOI must be a non-empty string.")
+
+        doi_slug = self.safe_doi_slug(clean_doi)
+        paper_dir = self.cache_dir / doi_slug
+        pdf_path = paper_dir / "paper.pdf"
+        meta_path = paper_dir / "metadata.json"
+        legacy_meta_path = paper_dir / "meta.json"
+
+        # Reuse valid existing cache idempotently without overwriting PDF or translation outputs.
+        if pdf_path.is_file() and meta_path.is_file():
+            try:
+                existing_meta = json.loads(meta_path.read_text(encoding="utf-8"))
+                existing_doi = str(existing_meta.get("doi") or "").replace("https://doi.org/", "").strip()
+                pdf_head = pdf_path.read_bytes()[:5]
+                if (
+                    existing_doi.casefold() == clean_doi.casefold()
+                    and pdf_head == b"%PDF-"
+                    and self._preflight_verify_figures(pdf_path, min_figures=min_figures)
+                ):
+                    return existing_meta
+            except Exception:
+                pass
+
+        fetched = self._fetch_doi_metadata(clean_doi)
+        pdf_bytes, channel = self._download_pdf_3tier(clean_doi, fetched.get("oa_url", ""))
+        if not pdf_bytes or not pdf_bytes.startswith(b"%PDF-"):
+            raise RuntimeError(f"Failed to download a valid PDF for DOI '{clean_doi}' (channel={channel}).")
+
+        paper_dir.mkdir(parents=True, exist_ok=True)
+        tmp_pdf = paper_dir / "paper.pdf.tmp"
+        tmp_pdf.write_bytes(pdf_bytes)
+        try:
+            if not self._preflight_verify_figures(tmp_pdf, min_figures=min_figures):
+                raise RuntimeError(
+                    f"Downloaded PDF for DOI '{clean_doi}' failed figure preflight verification (min_figures={min_figures})."
+                )
+            tmp_pdf.replace(pdf_path)
+        except Exception:
+            if tmp_pdf.exists():
+                tmp_pdf.unlink()
+            raise
+
+        meta = {
+            "account": account_key,
+            "doi": fetched["doi"],
+            "doi_slug": doi_slug,
+            "url": f"https://doi.org/{fetched['doi']}",
+            "download_channel": channel,
+            "pdf_path": str(pdf_path),
+            "folder": str(paper_dir),
+            "title": fetched["title"],
+            "journal": fetched["journal"],
+            "publication_date": fetched["publication_date"],
+            "year": fetched["year"],
+            "cited_by_count": fetched["cited_by_count"],
+            "query_used": f"doi:{clean_doi}",
+            "authors": fetched["authors"],
+            "institutions": fetched["institutions"],
+        }
+        meta_json = json.dumps(meta, indent=2, ensure_ascii=False)
+        legacy_meta_path.write_text(meta_json, encoding="utf-8")
+        meta_path.write_text(meta_json, encoding="utf-8")
+        return meta
 
     def harvest(
         self,

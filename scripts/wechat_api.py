@@ -186,6 +186,76 @@ def command_mass_send(args)->int:
     ledger={"account":account["key"],"media_id":args.media_id,"msg_id":result.get("msg_id"),"msg_data_id":result.get("msg_data_id"),
       "status":"mass_send_accepted","action":"mass_send_all","submitted_at":datetime.now(timezone.utc).isoformat(),"target":"all"}
     write_json(record_path(account["key"],args.media_id),ledger);print(json.dumps(ledger,ensure_ascii=False,indent=2));return 0
+
+
+def ensure_api_draft_allowed(account: dict[str, Any]) -> None:
+    if not account.get("allow_api_draft", False):
+        raise WeChatError("Draft creation disabled in account configuration (allow_api_draft is false)")
+
+def upload_image_as_permanent_material(client: WeChatClient, image_path: Path) -> dict[str, Any]:
+    if not image_path.is_file():
+        raise WeChatError(f"Image missing: {image_path}")
+    result = client.upload("/cgi-bin/material/add_material", image_path, {"type": "image"})
+    media_id = result.get("media_id")
+    url = result.get("url") or result.get("cdn_url")
+    if not media_id:
+        raise WeChatError(f"Permanent material upload returned no media_id for {image_path.name}")
+    return {"media_id": str(media_id), "url": str(url or ""), "name": image_path.name}
+
+def upload_body_image(client: WeChatClient, image_path: Path) -> str:
+    if not image_path.is_file():
+        raise WeChatError(f"Body image missing: {image_path}")
+    result = client.upload("/cgi-bin/media/uploadimg", image_path)
+    url = result.get("url")
+    if not url:
+        raise WeChatError(f"uploadimg returned no URL for {image_path.name}")
+    return str(url)
+
+def create_multi_article_draft_api(
+    account_key: str,
+    prepared_articles: list[dict[str, Any]],
+    *,
+    accounts_config: Path | None = None,
+) -> dict[str, Any]:
+    account = load_account(account_key, accounts_config)
+    ensure_api_draft_allowed(account)
+    client = WeChatClient(account["app_id"], account["app_secret"], account["key"])
+    articles_payload = []
+    for idx, art in enumerate(prepared_articles):
+        title = str(art.get("title") or "").strip()
+        if not title:
+            raise WeChatError(f"Article {idx+1} title missing")
+        author = str(art.get("author") or account.get("author") or "")[:16]
+        digest = str(art.get("digest") or "")[:120]
+        content = str(art.get("content") or art.get("html_body") or "")
+        thumb_media_id = str(art.get("thumb_media_id") or art.get("file_id") or "").strip()
+        if not thumb_media_id:
+            raise WeChatError(f"Article {idx+1} is missing thumb_media_id")
+        if not content:
+            raise WeChatError(f"Article {idx+1} content is empty")
+        payload = {
+            "title": title[:64],
+            "author": author,
+            "digest": digest,
+            "content": content,
+            "thumb_media_id": thumb_media_id,
+            "need_open_comment": int(bool(art.get("need_open_comment", False))),
+            "only_fans_can_comment": int(bool(art.get("only_fans_can_comment", False))),
+        }
+        if art.get("source_url"):
+            payload["content_source_url"] = str(art["source_url"])
+        articles_payload.append(payload)
+    result = client.call_json("/cgi-bin/draft/add", {"articles": articles_payload})
+    media_id = result.get("media_id")
+    if not media_id:
+        raise WeChatError("draft/add returned no media_id; inspect draft box before retry", ambiguous=True)
+    return {"media_id": str(media_id), "raw_response": result, "account": account_key, "articles_count": len(articles_payload)}
+
+def get_draft_api(account_key: str, media_id: str, *, accounts_config: Path | None = None) -> dict[str, Any]:
+    account = load_account(account_key, accounts_config)
+    client = WeChatClient(account["app_id"], account["app_secret"], account["key"])
+    return client.call_json("/cgi-bin/draft/get", {"media_id": str(media_id)})
+
 def command_status(args)->int:
     account=load_account(args.account,Path(args.accounts_config) if args.accounts_config else None);client=WeChatClient(account["app_id"],account["app_secret"],account["key"])
     if args.kind=="publish":
