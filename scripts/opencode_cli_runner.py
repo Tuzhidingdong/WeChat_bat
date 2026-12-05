@@ -22,6 +22,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from scripts.opencode_model_catalog import is_valid_qualified_model_id
 from scripts.opencode_model_router import load_runtime_model_routes
 
 MINIMUM_CLI_VERSION = (2, 2, 5)
@@ -2375,11 +2376,11 @@ class OpenCodeCLIClient:
             )
             normalized_ids = {
                 str(value).strip() for value in (allowed_ids or [])
-                if isinstance(value, str) and value.count("/") == 1 and not any(ch.isspace() for ch in value)
+                if is_valid_qualified_model_id(value)
             }
             normalized_paid_ids = {
                 str(value).strip() for value in (paid_ids or [])
-                if isinstance(value, str) and value.count("/") == 1 and not any(ch.isspace() for ch in value)
+                if is_valid_qualified_model_id(value)
             }
             pricing_by_id = {
                 str(item.get("model_id") or ""): item

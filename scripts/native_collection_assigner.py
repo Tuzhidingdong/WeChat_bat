@@ -9,6 +9,7 @@ import argparse
 import json
 import re
 import sys
+import time
 from pathlib import Path
 from urllib.parse import urlencode, urlsplit, parse_qs
 
@@ -191,6 +192,29 @@ def _read_selected_collection(page, selectors: dict) -> str:
     return _read_locator(locator)
 
 
+def _find_visible_collection_matches(
+    page,
+    option_selector: str,
+    expected: str,
+    *,
+    timeout_ms: int = 6000,
+) -> list:
+    """Poll for visible option elements matching expected text without hanging on hidden DOM siblings."""
+    deadline = time.monotonic() + max(0.2, timeout_ms / 1000.0)
+    while True:
+        candidates = page.locator(option_selector).filter(has_text=expected)
+        exact_matches = [
+            candidate
+            for candidate in candidates.all()
+            if candidate.is_visible() and normalize_text(_read_locator(candidate)) == expected
+        ]
+        if exact_matches:
+            return exact_matches
+        if time.monotonic() >= deadline:
+            return []
+        page.wait_for_timeout(150)
+
+
 def _select_one_collection(page, selectors: dict, target: dict, unassigned_text: str) -> None:
     selected = _read_selected_collection(page, selectors)
     expected = target["collection_name"]
@@ -202,23 +226,37 @@ def _select_one_collection(page, selectors: dict, target: dict, unassigned_text:
             "the automation will not replace it."
         )
 
-    _one_visible(page, selectors.get("collection_open", ""), "collection_open").click(timeout=8000)
+    open_selector = selectors.get("collection_open", "")
     search_selector = selectors.get("collection_search", "")
     if not search_selector:
         raise NativeCollectionAssignmentError("Local browser config is missing selectors.collection_search.")
+    option_selector = selectors.get("collection_option", "")
+    if not option_selector:
+        raise NativeCollectionAssignmentError("Local browser config is missing selectors.collection_option.")
+
+    _one_visible(page, open_selector, "collection_open").click(timeout=8000)
     page.locator(search_selector).wait_for(state="visible", timeout=10000)
     search = _one_visible(page, search_selector, "collection_search")
     search.fill(expected, timeout=8000)
 
-    option_selector = selectors.get("collection_option", "")
-    if not option_selector:
-        raise NativeCollectionAssignmentError("Local browser config is missing selectors.collection_option.")
-    candidates = page.locator(option_selector).filter(has_text=expected)
-    candidates.first.wait_for(state="visible", timeout=8000)
-    exact_matches = []
-    for candidate in candidates.all():
-        if candidate.is_visible() and normalize_text(_read_locator(candidate)) == expected:
-            exact_matches.append(candidate)
+    exact_matches = _find_visible_collection_matches(page, option_selector, expected, timeout_ms=6000)
+    if not exact_matches:
+        # WeChat's Vue dropdown occasionally leaves options hidden after a fast fill or closes
+        # during animation; re-trigger input or re-open the picker once before failing.
+        if search.is_visible():
+            search.click(timeout=3000)
+            search.fill("", timeout=3000)
+            if hasattr(search, "type"):
+                search.type(expected, delay=25)
+            else:
+                search.fill(expected, timeout=8000)
+        else:
+            _one_visible(page, open_selector, "collection_open").click(timeout=8000)
+            page.locator(search_selector).wait_for(state="visible", timeout=10000)
+            search = _one_visible(page, search_selector, "collection_search")
+            search.fill(expected, timeout=8000)
+        exact_matches = _find_visible_collection_matches(page, option_selector, expected, timeout_ms=6000)
+
     if len(exact_matches) != 1:
         raise NativeCollectionAssignmentError(
             f"Collection option {expected!r} must match exactly one visible result; matched={len(exact_matches)}."
@@ -354,36 +392,51 @@ def assign_native_collections_on_page(
         )
     _verify_account(page, selectors, account_display_name)
 
-    # Dismiss any onboarding/education dialog that may intercept clicks
-    try:
-        edu_close = page.locator(".education-dialog__body .weui-desktop-dialog__close-btn, .education-dialog__body button:has-text('知道了')")
-        if edu_close.count() > 0 and edu_close.first.is_visible():
-            edu_close.first.click(timeout=3000)
-            page.wait_for_timeout(500)
-    except Exception:
-        pass
+    def _dismiss_education_dialog() -> None:
+        try:
+            edu_close = page.locator(".education-dialog__body .weui-desktop-dialog__close-btn, .education-dialog__body button:has-text('知道了')")
+            if edu_close.count() > 0 and edu_close.first.is_visible():
+                edu_close.first.click(timeout=3000)
+                page.wait_for_timeout(500)
+        except Exception:
+            pass
+
+    _dismiss_education_dialog()
 
     # Each article follows the confirmed UI path. Already-correct assignments remain idempotent.
     slot_errors: list[str] = []
-    for target in targets:
-        try:
-            _current_article(page, selectors, target)
-            selected = _read_selected_collection(page, selectors)
-            expected = target["collection_name"]
-            if selected == expected:
-                continue
-            _select_one_collection(page, selectors, target, unassigned_text)
-        except Exception as exc:
-            screenshot = _capture_collection_diagnostic(
-                page, account_key=account_key, appmsgid=str(appmsgid), error=exc
-            )
-            msg = f"slot={target.get('slot')}: {exc}"
-            if screenshot:
-                msg += f" (screenshot: {screenshot})"
-            slot_errors.append(msg)
-            # Do not navigate to another article while a failed picker/dialog may still
-            # cover the editor. Abort the batch before any further UI interaction.
+    for batch_attempt in range(2):
+        slot_errors = []
+        transient_retry = False
+        for target in targets:
+            try:
+                _current_article(page, selectors, target)
+                selected = _read_selected_collection(page, selectors)
+                expected = target["collection_name"]
+                if selected == expected:
+                    continue
+                _select_one_collection(page, selectors, target, unassigned_text)
+            except Exception as exc:
+                is_transient = (not isinstance(exc, NativeCollectionAssignmentError)) or ("matched=0." in str(exc))
+                if batch_attempt == 0 and is_transient:
+                    transient_retry = True
+                    break
+                screenshot = _capture_collection_diagnostic(
+                    page, account_key=account_key, appmsgid=str(appmsgid), error=exc
+                )
+                msg = f"slot={target.get('slot')}: {exc}"
+                if screenshot:
+                    msg += f" (screenshot: {screenshot})"
+                slot_errors.append(msg)
+                # Do not navigate to another article while a failed picker/dialog may still
+                # cover the editor. Abort the batch before any further UI interaction.
+                break
+        if not transient_retry:
             break
+        page.goto(editor_url, wait_until="domcontentloaded", timeout=45000)
+        page.wait_for_timeout(1200)
+        _verify_account(page, selectors, account_display_name)
+        _dismiss_education_dialog()
 
     if slot_errors:
         raise NativeCollectionAssignmentError(

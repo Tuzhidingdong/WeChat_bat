@@ -440,6 +440,87 @@ class RouterProjectShapeTests(unittest.TestCase):
             self.assertEqual(record.get("state"), "completed")
             self.assertTrue(worker_artifact_paths(artifact_path)["staging"].is_file())
 
+    def test_multi_slash_nvidia_models_pass_authorization_context_and_cli_validation(self) -> None:
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from scripts.opencode_model_catalog import ModelCatalogSnapshot, is_valid_qualified_model_id
+        from scripts.opencode_model_router import build_model_authorization_context
+        from scripts import opencode_cli_runner as cli
+
+        for valid_id in (
+            "opencode-go/iceman-contributor-free",
+            "nvidia/stepfun-ai/step-5-preview",
+            "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b",
+        ):
+            self.assertTrue(is_valid_qualified_model_id(valid_id), valid_id)
+
+        for invalid_id in ("", "no-slash", "/leading", "trailing/", "a//b", "a b", "a/../b"):
+            self.assertFalse(is_valid_qualified_model_id(invalid_id), invalid_id)
+
+        snapshot = ModelCatalogSnapshot(
+            models=[],
+            source="live",
+            fetched_at="2026-12-05T00:00:00+00:00",
+            attempted_at="2026-12-05T00:00:00+00:00",
+            snapshot_sha256="snap-sha",
+        )
+        candidates = [
+            {
+                "model_id": "nvidia/stepfun-ai/step-5-preview",
+                "pricing_class": "free",
+                "estimated_cost_usd": 0.0,
+                "prices_per_million_tokens": {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0},
+            },
+            {
+                "model_id": "nvidia/nvidia/nemotron-3.5-lightning-30b-a3b",
+                "pricing_class": "free",
+                "estimated_cost_usd": 0.0,
+                "prices_per_million_tokens": {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0},
+            },
+            {
+                "model_id": "opencode-go/iceman-contributor-free",
+                "pricing_class": "free",
+                "estimated_cost_usd": 0.0,
+                "prices_per_million_tokens": {"input": 0, "output": 0, "cache_read": 0, "cache_write": 0},
+            },
+        ]
+        auth_ctx = build_model_authorization_context(
+            snapshot=snapshot,
+            policy={"paid_fallback_enabled": False, "unknown_price_policy": "exclude", "roles": {"writer": {}}},
+            role="writer",
+            candidates=candidates,
+            policy_fingerprint="policy-fp",
+        )
+        self.assertIn("nvidia/stepfun-ai/step-5-preview", auth_ctx.allowed_model_ids)
+        self.assertIn("nvidia/nvidia/nemotron-3.5-lightning-30b-a3b", auth_ctx.allowed_model_ids)
+        self.assertEqual(len(auth_ctx.allowed_model_ids), 3)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            agent_dir = root / ".opencode" / "agents"
+            agent_dir.mkdir(parents=True)
+            (agent_dir / f"{cli.AGENT_ID}.md").write_text("agent", encoding="utf-8")
+
+            client = cli.OpenCodeCLIClient()
+            with (
+                patch.object(cli, "resolve_cli", return_value="opencode-cli.exe"),
+                patch.object(cli, "_validate_worker_agent", return_value="agent-sha"),
+                patch.object(client, "_find_active_worker", side_effect=RuntimeError("reached_past_auth")),
+            ):
+                with self.assertRaises(RuntimeError) as ctx:
+                    client.start_worker(
+                        raw_root=str(root),
+                        role="writer",
+                        worker_slot="writer_slot_1",
+                        model_id="nvidia/stepfun-ai/step-5-preview",
+                        task="Write article",
+                        attempt_id="attempt_1",
+                        input_signature="sig_1",
+                        authorization_context=auth_ctx.to_dict(),
+                    )
+                self.assertEqual(str(ctx.exception), "reached_past_auth")
+
 
 if __name__ == "__main__":
     unittest.main()

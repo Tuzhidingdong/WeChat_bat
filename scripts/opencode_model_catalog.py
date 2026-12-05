@@ -17,6 +17,17 @@ from urllib.parse import urlencode
 API_PATH = "/api/model"
 
 
+def is_valid_qualified_model_id(value: Any) -> bool:
+    """Return True for provider-qualified model IDs including nested namespaces (e.g. nvidia/org/model)."""
+    if not isinstance(value, str):
+        return False
+    text = value.strip()
+    if not text or text != value or any(ch.isspace() for ch in text):
+        return False
+    parts = text.split("/")
+    return len(parts) >= 2 and all(part and part not in {".", ".."} for part in parts)
+
+
 class ModelCatalogError(RuntimeError):
     """Raised when no fresh effective OpenCode project model list is available."""
 

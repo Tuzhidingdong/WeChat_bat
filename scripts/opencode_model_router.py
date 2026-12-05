@@ -7,7 +7,12 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from scripts.opencode_model_catalog import ModelCatalogError, ModelCatalogSnapshot, load_model_catalog
+from scripts.opencode_model_catalog import (
+    ModelCatalogError,
+    ModelCatalogSnapshot,
+    is_valid_qualified_model_id,
+    load_model_catalog,
+)
 
 
 @dataclass(frozen=True)
@@ -71,7 +76,7 @@ def build_model_authorization_context(
     valid_candidates = [
         item for item in candidates
         if isinstance(item, dict)
-        and str(item.get("model_id") or "").count("/") == 1
+        and is_valid_qualified_model_id(item.get("model_id"))
     ]
     ids = tuple(str(item["model_id"]) for item in valid_candidates)
     pricing = tuple(
