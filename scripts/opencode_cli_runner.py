@@ -149,27 +149,36 @@ def release_completed_job_result_claims(
             continue
         receipt_path = job_dir / "recovery_receipt.json"
         recovered_path = job_dir / "recovered_result.md"
+        evidence_source = "job_local_recovery"
         if not receipt_path.is_file() or not recovered_path.is_file():
-            continue
-        try:
-            receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
-        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
-            continue
-        if not isinstance(receipt, dict):
-            continue
-        receipt_sha = str(receipt.get("output_sha256") or "")
-        try:
-            recovered_bytes = recovered_path.read_bytes()
-        except OSError:
-            continue
-        recovered_sha = _sha256(recovered_bytes)
-        recovered_normalized_sha = _sha256_ignoring_trailing_whitespace(recovered_bytes)
-        # The archived round report and the job-local recovery copy can differ
-        # by a single trailing newline. Compare both exact and normalized hashes.
-        if receipt_sha not in (recovered_sha, recovered_normalized_sha):
-            continue
-        if archived_normalized_sha != recovered_normalized_sha:
-            continue
+            # A quality-fail round archives the report before the supervisor has
+            # written the job-local recovery copy. The completed job record
+            # already carries the hash verified at completion time; use it as
+            # evidence instead of skipping this otherwise verified job.
+            evidence_source = "job_final_text_sha256"
+            record_sha = str(record.get("final_text_sha256") or "")
+            if record_sha not in (archived_sha, archived_normalized_sha):
+                continue
+        else:
+            try:
+                receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+            except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                continue
+            if not isinstance(receipt, dict):
+                continue
+            receipt_sha = str(receipt.get("output_sha256") or "")
+            try:
+                recovered_bytes = recovered_path.read_bytes()
+            except OSError:
+                continue
+            recovered_sha = _sha256(recovered_bytes)
+            recovered_normalized_sha = _sha256_ignoring_trailing_whitespace(recovered_bytes)
+            # The archived round report and the job-local recovery copy can differ
+            # by a single trailing newline. Compare both exact and normalized hashes.
+            if receipt_sha not in (recovered_sha, recovered_normalized_sha):
+                continue
+            if archived_normalized_sha != recovered_normalized_sha:
+                continue
 
         updated = dict(record)
         updated["original_result_path"] = original_result_path
@@ -203,8 +212,9 @@ def release_completed_job_result_claims(
             "original_result_path": original_result_path,
             "archived_result_path": str(archived),
             "output_sha256": archived_sha,
-            "receipt_path": str(receipt_path),
-            "recovered_result_path": str(recovered_path),
+            "evidence_source": evidence_source,
+            "receipt_path": str(receipt_path) if evidence_source == "job_local_recovery" else None,
+            "recovered_result_path": str(recovered_path) if evidence_source == "job_local_recovery" else None,
         }
         try:
             (job_dir / "result_path_release.json").write_text(

@@ -81,3 +81,32 @@
 - 合集修复（collection-only，draft-only，不重跑流水线、不新建草稿）：`python -X utf8 scripts\native_collection_assigner.py --account research_subscription --appmsgid 100001150 assign` → `DRAFT_SELECTION_VERIFIED`，4/4 槽位（SAVED_DRAFT_EDITOR_READBACK，`native_album_membership=PENDING_PUBLICATION`）。与 guoke 早前同类修复一致。
 - 旧 `delivery_result.json` 仍记录 `collection_state=NATIVE_ASSIGNMENT_PENDING`（assigner 不改该文件）；权威证据为 assigner 的 `DRAFT_SELECTION_VERIFIED` 输出。
 - 结论：research_subscription 草稿已成功生成并回读验证，合集勾选已补齐；未发布、未群发、未改 .env/Cookie/Edge Profile，未动 guoke，未清理 12-03 旧桌面 OpenCode 进程。
+
+### 08:0x（12-05）— 同步上游 9aa3f30 并全新验证 run
+- 授权范围：同步 `9aa3f30`、跑定向单测、归档旧 research run、全新启动、观察 Stage 6 nvidia 授权与 Stage 7 原生合集、必要时最小化自愈（同类最多 3 次）、草稿-only。
+- 同步：`git fetch https://github.com/Tuzhidingdong/WeChat_bat.git fix/vision-model-selection-local-closure-20261203` → `FETCH_HEAD=9aa3f30`；`git merge --ff-only FETCH_HEAD` 从 `a03c88f` 快进到 `9aa3f30`（`git rev-parse --short HEAD=9aa3f30`）。
+- 上游提交 `9aa3f30`：`opencode_model_catalog.is_valid_qualified_model_id()` 接受嵌套命名空间 ID；`build_model_authorization_context()` 与 CLI pre-submission 校验均改用该函数（不再 `count("/")==1`）；`native_collection_assigner.py` 加固 picker；新增 2 组测试。
+- 只读复核本地配置（未修改）：`config/opencode_models_policy.json` 与 `config/opencode_models_policy.example.json` 字节一致（sha `e420df831e874641…`）；`paid_fallback_enabled=false`；`config/windows_runtime.json.opencode_cli_path=C:\Users\Administrator\AppData\Roaming\ai.opencode.desktop\cli\2.4.4-x64\opencode-cli.exe`（v2.4.4）。5 个 nvidia 首选 ID + iceman 完整保留。
+- 定向单测：`python -m pytest -q tests/test_vision_model_router_project_shape.py tests/test_native_collection_assigner_hardening.py tests/test_authorization_context_catalog_timestamp.py tests/test_completed_job_result_path_release.py -p no:cacheprovider` → **34 passed**。
+- 只读路由核对：catalog（fetched_at `2026-12-05T00:11:44+00:00`，587 models）拼接后 5 个首选 nvidia ID 中 4 个存在（`mistral-large-4-1t-a52b` 不在当前目录），`opencode-go/iceman-contributor-free` 存在；ID 拼接 `nvidia/<org>/<model>` 与授权函数新规则一致。
+- 归档：已完成 run `20261205T004052-3fc36894`（daily）→ `data/daily_runs/_archived/research_subscription/`；控制器 `20261205T004052-86cf821e`（autonomous）→ `data/autonomous_runs/_archived/`。同名 guoke 控制器 `20261205T010002-ac39c7bf` 属 guoke_lowcarbon，**未触碰**。
+- 启动：清除 `OPENCODE_CLI_PATH`/`OPENCODE_AUTH_CLI_PATH`，`WECHAT_DRAFTS_CONFIRM=YES`、`WECHAT_PROVENANCE_GATE_V1=1`，`Run_WeChat_Drafts_Research.bat` → 日志 `logs/launcher/issue15_research_9aa3f30_*.log`。启动前无 python 残留；仅保留 12-03 旧桌面 CLI PID 27780。
+
+### 09:31（12-05）— 失败 #5（同类第 3 次/上限）与修复 #5：释放证据尚未落盘
+- 运行 `20261205T081233-741ab816` / `20261205T081233-dc2bbf3a` 在 Stage 6 第 1 轮总编审核 FAIL（定位篇目 1）→ 定向修复 Writer 成功 → 第 2 轮 Reviewer 派发抛 `Reviewer dispatch raised before returning a job_id`，EXIT 2，未创建草稿。
+- 关键正向证据：**5 个 nvidia 首选模型全部实际派发且成功**（translator stepfun 9/9、minimax 1/1、mistral 1/1、nemotron-lightning 1/1、nemotron-nano-reasoning 1/1），全程 0 次 `MODEL_NOT_AUTHORIZED_PRE_SUBMISSION`；其余 translator 由 iceman 27 次 + 其他免费 3 次完成，writer/reviewer 全 iceman。总调用 53（成功 51，失败/重调度 2：1 为 tinsel-alpha 空输出、1 为本次 Reviewer 派发），费用 $0.0000。
+- 根因（新证据）：job `cli-1dd99e6928ff4f6cae0c971fdf4421e0` state=completed、`final_text_sha256=8fcb663c…`、`result_path` 仍指向固定的 `review_report.md`；归档报告 `review_report.round1.fail.md` 2317 B / sha `2036dc60…`，去尾随换行 sha `8fcb663c…`。**释放函数被调用时（09:28:33），job-local `recovered_result.md` 与 `recovery_receipt.json` 尚未写出（09:31:22/23 才由冲突检测时补写）**，旧逻辑因证据文件缺失直接 `continue`，未释放路径占用。
+- 修复 #5（`scripts/opencode_cli_runner.py release_completed_job_result_claims()`）：当 job-local 恢复证据尚未落盘时，回退使用已完成 job 记录自带的 `final_text_sha256`（与归档报告精确或去尾随空白 SHA 一致才释放）；审计新增 `evidence_source` 字段；其余安全条件（state=completed、result_path 精确匹配、不得覆盖证据）不变。
+- 单测：`tests/test_completed_job_result_path_release.py` 新增 2 条（记录哈希回退释放 / 无证据且无记录哈希不释放）；定向测试 **36 passed**。
+- 失败 run 归档：`20261205T081233-dc2bbf3a` → daily `_archived/research_subscription/`；`20261205T081233-741ab816` → autonomous `_archived/`；重启 BAT。
+- 同类错误自主修复次数：2（上轮 #4/#4b）+ 1（本轮 #5）= **3/3，已达上限**，不得再自愈同类问题。
+
+### 09:53（12-05）— 修复 #5 后全新运行成功（Objective achieved）
+- 日志：`logs/launcher/issue16_research_fix5_20261205T093418.log`；启动 09:34:18，结束 09:53:03，**EXIT 0**。
+- Controller `20261205T093429-e7f19dcf`，Pipeline `20261205T093429-b150ec11`。
+- Stage 6 第 1、2 轮总编审核均 FAIL，两次均触发 `[Reviewer 路径释放] 已归档并释放 1 个已完成 Reviewer job 的报告路径占用`，第 2 次修复后第 3 轮审核 PASS；证明修复 #5 的 job 记录哈希回退路径在主流程内真实生效。
+- Stage 7 主流程内直接完成原生合集勾选：`collection_state=DRAFT_SELECTION_VERIFIED`，4/4 槽位（文献研究与论文工作流 / 科学机器学习与材料信息学 / 计算化学与原子尺度模拟 / 科研智能体与 AI for Science），`native_album_membership=PENDING_PUBLICATION`，`collection_error=null`，**无需事后补跑 assigner**。
+- 新草稿 `appmsgid=100001169`，4 篇；`delivery_state=DRAFT_CREATED_COLLECTION_CONFIGURED`；Stage 8 回读 `verified=true`、4/4 标题匹配，截图 `data\runtime\delivery_screenshots\research_subscription_100001169.png`。
+- 本轮 worker：38/38 成功、0 失败/恢复；全部 `opencode-go/iceman-contributor-free`（reviewer 6、translator 26、writer 6），tokens 输入 1,097,042 / 输出 65,311 / 推理 108,292，费用 $0.0000；`publication_performed=false`。本轮 iceman 全程成功故未触发 nvidia 回退。
+- 合并两轮证据：首个 9aa3f30 run 中 5 个 nvidia 首选模型全部实际派发并成功、0 次 `MODEL_NOT_AUTHORIZED_PRE_SUBMISSION`；本轮 0 次授权错误。授权层结构性阻断已消除。
+- 红线保持：未改 .env/Cookie/Edge Profile，未碰 guoke（其 run `20261205T010002-ac39c7bf` 未触碰），未清理 12-03 旧 CLI PID 27780，未发布/群发。

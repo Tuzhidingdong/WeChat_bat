@@ -110,6 +110,53 @@ class CompletedJobResultPathReleaseTests(unittest.TestCase):
 
             self.assertEqual(released, [])
 
+    def test_release_before_job_local_recovery_uses_recorded_final_text_hash(self):
+        """Quality-fail archiving can precede the supervisor's recovery copy.
+
+        The completed job record already stores the verified final-text hash;
+        that is sufficient evidence to release the reused output path.
+        """
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            claimed = root / "run" / "review_report.md"
+            archived = root / "run" / "review_report.round1.fail.md"
+            content = '{"overall_verdict": "FAIL"}'
+            job_dir, digest = self._make_job(root, claimed, content)
+            (job_dir / "recovery_receipt.json").unlink()
+            (job_dir / "recovered_result.md").unlink()
+            record = json.loads((job_dir / "job.json").read_text(encoding="utf-8"))
+            record["final_text_sha256"] = digest
+            (job_dir / "job.json").write_text(json.dumps(record, ensure_ascii=False), encoding="utf-8")
+            archived.write_text(content + "\n", encoding="utf-8")
+
+            released = release_completed_job_result_claims(
+                root, claimed, archived_result_path=archived,
+                expected_sha256=hashlib.sha256(archived.read_bytes()).hexdigest(),
+            )
+
+            self.assertEqual(released, [job_dir.name])
+            updated = json.loads((job_dir / "job.json").read_text(encoding="utf-8"))
+            self.assertEqual(os.path.normcase(Path(updated["result_path"]).resolve()), os.path.normcase(archived.resolve()))
+            audit = json.loads((job_dir / "result_path_release.json").read_text(encoding="utf-8"))
+            self.assertEqual(audit["evidence_source"], "job_final_text_sha256")
+            self.assertIsNone(audit["receipt_path"])
+
+    def test_missing_evidence_without_recorded_hash_does_not_release(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            claimed = root / "run" / "review_report.md"
+            archived = root / "run" / "review_report.round1.fail.md"
+            job_dir, _ = self._make_job(root, claimed, "report")
+            (job_dir / "recovery_receipt.json").unlink()
+            (job_dir / "recovered_result.md").unlink()
+            archived.write_text("report", encoding="utf-8")
+
+            released = release_completed_job_result_claims(root, claimed, archived_result_path=archived)
+
+            self.assertEqual(released, [])
+            record = json.loads((job_dir / "job.json").read_text(encoding="utf-8"))
+            self.assertEqual(record["result_path"], str(claimed))
+
 
 if __name__ == "__main__":
     unittest.main()
