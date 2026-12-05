@@ -8,6 +8,7 @@
 )
 
 $ErrorActionPreference = "Stop"
+. (Join-Path $PSScriptRoot "Resolve_OpenCode_CLI.ps1")
 $HasResumeRun = $PSBoundParameters.ContainsKey("ResumeRun")
 if ($HasResumeRun -and [string]::IsNullOrWhiteSpace($ResumeRun)) {
     throw "--ResumeRun requires a non-empty run ID."
@@ -57,7 +58,25 @@ try {
         if ($Runtime.opencode_cli_path) {
             $OpenCode = [string]$Runtime.opencode_cli_path
             if (-not (Test-Path -LiteralPath $OpenCode -PathType Leaf)) {
-                throw "Configured OpenCode CLI executable is missing: $OpenCode. Re-run scripts\Initialize_WeChat_Drafts.ps1."
+                $ResolvedOpenCode = Resolve-OpenCodeCliPath -AppDataDir $env:APPDATA
+                if (-not $ResolvedOpenCode) {
+                    throw "Configured OpenCode CLI executable is missing: $OpenCode. No OpenCode CLI was found under AppData or PATH. Re-run scripts\Initialize_WeChat_Drafts.ps1."
+                }
+                $VerifiedOpenCode = Test-OpenCodeCliVersion -Path $ResolvedOpenCode
+                $Runtime.opencode_cli_path = $VerifiedOpenCode.Path
+                if ($Runtime.PSObject.Properties.Match("opencode_cli_version").Count -gt 0) {
+                    $Runtime.opencode_cli_version = $VerifiedOpenCode.VersionText
+                } else {
+                    $Runtime | Add-Member -NotePropertyName "opencode_cli_version" -NotePropertyValue $VerifiedOpenCode.VersionText
+                }
+                if ($Runtime.PSObject.Properties.Match("configured_at").Count -gt 0) {
+                    $Runtime.configured_at = (Get-Date).ToString("o")
+                } else {
+                    $Runtime | Add-Member -NotePropertyName "configured_at" -NotePropertyValue ((Get-Date).ToString("o"))
+                }
+                Save-WindowsRuntimeConfig -Path $RuntimeConfig -Runtime $Runtime
+                Write-Host "[Bootstrap] OpenCode CLI missing at '$OpenCode'; auto-updated to '$($VerifiedOpenCode.Path)' ($($VerifiedOpenCode.VersionText))." -ForegroundColor Yellow
+                $OpenCode = $VerifiedOpenCode.Path
             }
             $env:OPENCODE_CLI_PATH = $OpenCode
         }

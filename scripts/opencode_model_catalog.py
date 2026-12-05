@@ -153,18 +153,47 @@ def _redact(value: str) -> str:
     return re.sub(r"(?i)(Bearer\s+)[A-Za-z0-9._~+/=-]+", r"\1[REDACTED]", value)
 
 
-def _resolve_cli(cli_executable: str | None = None) -> str:
-    if cli_executable:
-        return str(cli_executable)
+def _parse_cli_semver(folder_name: str) -> tuple[int, int, int]:
+    match = re.search(r"(\d+)\.(\d+)\.(\d+)", folder_name or "")
+    if not match:
+        return (0, 0, 0)
+    return (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+
+
+def discover_opencode_cli() -> str | None:
+    """Resolve OpenCode CLI from OPENCODE_CLI_PATH, Desktop CLI dir (latest semver), or PATH."""
     configured = os.environ.get("OPENCODE_CLI_PATH", "").strip().strip('"')
     if configured:
         candidate = Path(configured).expanduser()
         if candidate.is_file():
             return str(candidate.resolve())
-        raise ModelCatalogError("Configured OPENCODE_CLI_PATH does not point to a file.")
-    executable = shutil.which("opencode")
+
+    appdata = os.environ.get("APPDATA", "").strip()
+    if appdata:
+        cli_root = Path(appdata) / "ai.opencode.desktop" / "cli"
+        if cli_root.is_dir():
+            candidates: list[tuple[tuple[int, int, int], float, Path]] = []
+            for entry in cli_root.iterdir():
+                if not entry.is_dir():
+                    continue
+                exe = entry / "opencode-cli.exe"
+                if exe.is_file():
+                    candidates.append((_parse_cli_semver(entry.name), entry.stat().st_mtime, exe))
+            if candidates:
+                candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+                return str(candidates[0][2].resolve())
+
+    return shutil.which("opencode")
+
+
+def _resolve_cli(cli_executable: str | None = None) -> str:
+    if cli_executable:
+        return str(cli_executable)
+    executable = discover_opencode_cli()
     if not executable:
-        raise ModelCatalogError("OpenCode CLI was not found on PATH.")
+        raise ModelCatalogError(
+            "OpenCode CLI was not found (checked OPENCODE_CLI_PATH, OpenCode Desktop CLI, and PATH)."
+        )
     return executable
 
 

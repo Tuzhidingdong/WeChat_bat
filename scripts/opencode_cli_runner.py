@@ -22,7 +22,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from scripts.opencode_model_catalog import is_valid_qualified_model_id
+from scripts.opencode_model_catalog import discover_opencode_cli, is_valid_qualified_model_id
 from scripts.opencode_model_router import load_runtime_model_routes
 
 MINIMUM_CLI_VERSION = (2, 2, 5)
@@ -301,11 +301,7 @@ def _redact(value: str) -> str:
 
 
 def resolve_cli() -> str | None:
-    configured = os.environ.get("OPENCODE_CLI_PATH", "").strip().strip('"')
-    if configured:
-        candidate = Path(configured).expanduser()
-        return str(candidate.resolve()) if candidate.is_file() else None
-    return shutil.which("opencode")
+    return discover_opencode_cli()
 
 
 def cli_model_id(model_id: str, authorized_model_ids) -> str:
