@@ -4211,7 +4211,11 @@ def _execute_translation_attempt(
                     expected_identity=artifact_identity,
                 )
                 artifact_receipt = promoted_receipt
-            output_sha = _sha256_bytes(translated_text.encode("utf-8"))
+            output_sha = (
+                _sha256_bytes(formal_output_path.read_bytes())
+                if formal_output_path.is_file()
+                else _sha256_bytes(translated_text.encode("utf-8"))
+            )
             _record_model_attempt(
                 project_root, "translator", model_id, job_id,
                 "completed",
@@ -4805,8 +4809,8 @@ def _translate_text_asset(
                     existing_text = _restored_existing
                     _atomic_write_text(output_path, existing_text)
                     old = dict(old)
-                    old["output_sha256"] = _sha256_bytes(existing_text.encode("utf-8"))
-            output_sha = _sha256_bytes(existing_text.encode("utf-8"))
+                    old["output_sha256"] = _sha256_bytes(output_path.read_bytes())
+            output_sha = _sha256_bytes(output_path.read_bytes())
             val_src_info = _resolve_chunk_validation_source(
                 source_chunk=source_chunk,
                 input_sha=input_sha,
@@ -4878,7 +4882,7 @@ def _translate_text_asset(
                     if provenance_gate_enabled:
                         _run_chunk_provenance_gate(chunk_id, source_chunk, output_path, reused_rec)
                         existing_text = output_path.read_text(encoding="utf-8", errors="replace")
-                        output_sha = reused_rec.get("output_sha256") or _sha256_bytes(existing_text.encode("utf-8"))
+                        output_sha = reused_rec.get("output_sha256") or _sha256_bytes(output_path.read_bytes())
                     new_records.append(reused_rec)
                     translated_parts.append(existing_text.strip())
                     if context_translation_enabled and paper_context is not None and prefix_ctx is not None:
@@ -5126,7 +5130,7 @@ def _translate_text_asset(
                 if not _is_validation_valid(recheck):
                     continue
                 _atomic_write_text(output_path, text + "\n")
-                out_sha = _sha256_bytes((text + "\n").encode("utf-8"))
+                out_sha = _sha256_bytes(output_path.read_bytes())
                 model_id = None
                 val_json_path = cand_path.with_suffix("").with_suffix(".validation.json")
                 if val_json_path.is_file():
@@ -5480,7 +5484,7 @@ def _translate_text_asset(
                                 validation = recheck_det
                                 if _is_validation_valid(recheck_det):
                                     output_path.parent.mkdir(parents=True, exist_ok=True)
-                                    output_path.write_text(repaired_text, encoding="utf-8")
+                                    _atomic_write_text(output_path, repaired_text)
                                     rec = dict(outcome.get("record") or {})
                                     rec.update(pre_call_chain_info)
                                     rec["input_contract_sha256"] = input_contract_sha
@@ -5979,7 +5983,7 @@ def _translate_text_asset(
         if context_translation_enabled and paper_context is not None:
             from scripts.translation_context import CONTEXT_SCHEMA_VERSION
             _verified_zh_text = output_path.read_text(encoding="utf-8", errors="replace")
-            _verified_out_sha = success_record.get("output_sha256") or _sha256_bytes(_verified_zh_text.encode("utf-8"))
+            _verified_out_sha = success_record.get("output_sha256") or _sha256_bytes(output_path.read_bytes())
             _verified_msg_id = success_record.get("last_verified_message_id") or success_record.get("last_message_id")
             if not success_record.get("session_continued"):
                 success_record["session_chain_mode"] = "isolated_new_session"
@@ -8215,7 +8219,9 @@ def _verify_translation_finalization(
             raw = output_path.read_bytes()
             if not record.get("output_sha256") or record.get("output_sha256") != _sha256_bytes(raw):
                 return False, f"Final body chunk output hash mismatch: {chunk_id}."
-            rebuilt_body_parts.append(raw.decode("utf-8", errors="replace").strip())
+            rebuilt_body_parts.append(
+                raw.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n").strip()
+            )
         rebuilt_body = "\n\n".join(part for part in rebuilt_body_parts if part).strip() + "\n"
         if rebuilt_body.encode("utf-8") != body_bytes:
             return False, "The full-translation asset does not reconstruct from its ordered chunk receipts."
@@ -9280,6 +9286,8 @@ def run_full_translation_worker(
                 manifest["complete"] = False
                 manifest["draft_delivery_eligible"] = False
                 manifest["finalization_error"] = final_error
+                manifest.pop("finalization_status", None)
+                manifest.pop("finalization_proof", None)
                 _atomic_write_json(manifest_path, manifest)
                 return {
                     "success": False,
