@@ -39,6 +39,11 @@ if "%~1"=="" (
     "%PYTHON_EXE%" -X utf8 -m scripts.analytics_collector %* >> "%LOG_FILE%" 2>&1
 )
 set "EXITCODE=%ERRORLEVEL%"
+echo [%DATE% %TIME%] Running 7-day history cleanup >> "%LOG_FILE%"
+"%PYTHON_EXE%" -X utf8 -m scripts.cleanup_old_history --days 7 >> "%LOG_FILE%" 2>&1
+if errorlevel 1 (
+    echo [%DATE% %TIME%] Warning: 7-day history cleanup returned non-zero (%ERRORLEVEL%) >> "%LOG_FILE%"
+)
 echo [%DATE% %TIME%] Finished with exit code %EXITCODE% >> "%LOG_FILE%"
 echo [WeeklyAnalytics] Finished with exit code %EXITCODE%. Log: %LOG_FILE%
 exit /b %EXITCODE%
