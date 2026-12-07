@@ -369,6 +369,54 @@ class RouterProjectShapeTests(unittest.TestCase):
         if sys.version_info >= (3, 11):
             self.assertIn("-P", captured["cmd"][:3])
         self.assertEqual(captured["kwargs"].get("env"), {"PWD": tmp, "NO_COLOR": "1"})
+        import os
+        import subprocess as _sp
+        if os.name == "nt":
+            flags = captured["kwargs"].get("creationflags", 0)
+            self.assertTrue(flags & getattr(_sp, "CREATE_NO_WINDOW", 0x08000000))
+            self.assertFalse(flags & getattr(_sp, "DETACHED_PROCESS", 0x00000008))
+
+    def test_supervisor_cli_main_spawns_child_with_create_no_window_on_windows(self):
+        import os
+        import subprocess as _sp
+        import sys
+        import tempfile
+        from pathlib import Path
+        from unittest.mock import patch
+        from scripts import local_worker_supervisor as lws
+
+        captured = {}
+
+        class _DummyChild:
+            pid = 54321
+
+            def wait(self):
+                return 0
+
+        def fake_popen(cmd, **kwargs):
+            captured["cmd"] = list(cmd)
+            captured["kwargs"] = dict(kwargs)
+            return _DummyChild()
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out_path = Path(tmp) / "events.jsonl"
+            out_path.write_text("ok\n", encoding="utf-8")
+            argv = [
+                "local_worker_supervisor.py",
+                "--state-dir", tmp,
+                "--chunk-id", "cli-1",
+                "--attempt-id", "cli-1",
+                "--job-id", "cli-1",
+                "--output-path", str(out_path),
+                "--", "opencode-cli.exe", "run",
+            ]
+            with patch.object(sys, "argv", argv), \
+                 patch("scripts.local_worker_supervisor.subprocess.Popen", side_effect=fake_popen), \
+                 patch("scripts.local_worker_supervisor._process_start_token", return_value="windows:1"):
+                lws._cli_main()
+        if os.name == "nt":
+            flags = captured["kwargs"].get("creationflags", 0)
+            self.assertTrue(flags & getattr(_sp, "CREATE_NO_WINDOW", 0x08000000))
 
     def test_completed_refresh_with_artifact_path_persists_staging_without_name_error(self):
         import json

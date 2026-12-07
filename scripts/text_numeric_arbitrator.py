@@ -239,7 +239,11 @@ def invoke_text_arbitration_model(
         except subprocess.TimeoutExpired:
             timeout_hit = True
             if os.name == "nt":
-                subprocess.run(["taskkill", "/PID", str(proc.pid), "/T", "/F"], capture_output=True)
+                subprocess.run(
+                    ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                    capture_output=True,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
             else:
                 proc.kill()
             proc.wait(timeout=5)

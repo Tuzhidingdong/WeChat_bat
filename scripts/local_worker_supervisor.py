@@ -224,7 +224,7 @@ def spawn_detached_supervisor(
 
     creationflags = 0
     if os.name == "nt":
-        creationflags = getattr(subprocess, "DETACHED_PROCESS", 0x00000008) | getattr(
+        creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) | getattr(
             subprocess, "CREATE_NEW_PROCESS_GROUP", 0x00000200
         )
 
@@ -284,6 +284,7 @@ def _cli_main() -> None:
     sup = LocalWorkerSupervisor(Path(args.state_dir))
     stdout_f = open(args.stdout_path, "wb") if args.stdout_path else None
     stderr_f = open(args.stderr_path, "wb") if args.stderr_path else None
+    child_creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000) if os.name == "nt" else 0
     try:
         child = subprocess.Popen(
             child_cmd,
@@ -291,6 +292,7 @@ def _cli_main() -> None:
             stdin=subprocess.DEVNULL,
             stdout=stdout_f if stdout_f is not None else None,
             stderr=stderr_f if stderr_f is not None else None,
+            creationflags=child_creationflags,
         )
     finally:
         if stdout_f is not None:
