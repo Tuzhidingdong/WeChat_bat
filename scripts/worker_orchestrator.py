@@ -333,7 +333,7 @@ def _remember_verified_model_success(
 ) -> bool:
     if not isinstance(candidate, dict):
         return False
-    return record_model_success(
+    ok = record_model_success(
         project_root,
         role=role,
         task_scope=task_scope,
@@ -345,6 +345,8 @@ def _remember_verified_model_success(
         catalog_snapshot_sha256=candidate.get("catalog_snapshot_sha256"),
         policy_fingerprint=candidate.get("policy_fingerprint"),
     )
+    _clear_model_failure_penalty(str(candidate.get("model_id") or ""))
+    return ok
 
 
 def _record_model_attempt(
@@ -397,6 +399,8 @@ _COOLDOWN_UNTIL_MONO = 0.0
 # Each entry: {"ts": float, "chars": int, "tokens": int, "model_id": str, "role": str, "reconciled": bool}
 _DISPATCH_HISTORY: deque[dict] = deque()
 _MODEL_UNAVAILABLE_UNTIL: dict[str, tuple[float, str]] = {}
+_MODEL_FAILURE_PENALTIES: dict[str, tuple[int, float, str]] = {}
+_MODEL_FAILURE_DECAY_SECONDS = 6 * 3600.0
 _MODEL_COOLDOWN_CACHE_PATH = Path(__file__).resolve().parent.parent / "data" / "runtime" / "opencode" / "model_cooldowns.json"
 _GLOBAL_DISPATCH_THROTTLE_PATH = Path(__file__).resolve().parent.parent / "data" / "runtime" / "opencode" / "dispatch_throttle.json"
 _MODEL_COOLDOWN_DISK_ENABLED = True
@@ -413,12 +417,13 @@ def _reset_worker_throttle_state() -> None:
         _COOLDOWN_UNTIL_MONO = 0.0
         _DISPATCH_HISTORY.clear()
         _MODEL_UNAVAILABLE_UNTIL.clear()
+        _MODEL_FAILURE_PENALTIES.clear()
         _MODEL_COOLDOWN_DISK_ENABLED = False
         _MODEL_COOLDOWN_DISK_LOADED = False
 
 
 def _load_persisted_model_cooldowns_locked() -> None:
-    """Hydrate unexpired cross-process model cooldowns into _MODEL_UNAVAILABLE_UNTIL."""
+    """Hydrate unexpired cross-process model cooldowns and recent failure counts."""
     global _MODEL_COOLDOWN_DISK_LOADED
     if not _MODEL_COOLDOWN_DISK_ENABLED or _MODEL_COOLDOWN_DISK_LOADED:
         return
@@ -434,18 +439,33 @@ def _load_persisted_model_cooldowns_locked() -> None:
         for mid, entry in raw.items():
             if not isinstance(entry, dict):
                 continue
+            reason = str(entry.get("reason") or "")
             until_wall = float(entry.get("until_epoch") or 0.0)
             rem = until_wall - now_wall
             if rem > 1.0:
-                reason = str(entry.get("reason") or "")
                 _MODEL_UNAVAILABLE_UNTIL[str(mid)] = (now_mono + rem, reason)
+            fail_count = int(entry.get("failure_count") or 0)
+            last_failed_wall = float(entry.get("last_failed_epoch") or 0.0)
+            age = now_wall - last_failed_wall
+            if fail_count > 0 and 0.0 <= age <= _MODEL_FAILURE_DECAY_SECONDS:
+                _MODEL_FAILURE_PENALTIES[str(mid)] = (
+                    fail_count,
+                    now_mono - age,
+                    reason,
+                )
     except Exception:
         return
 
 
-def _persist_model_cooldown_locked(model_id: str, block_s: float, reason: str) -> None:
-    """Persist long model cooldowns across launcher restarts."""
-    if not _MODEL_COOLDOWN_DISK_ENABLED or not model_id or block_s <= 60.0:
+def _persist_model_cooldown_locked(
+    model_id: str,
+    block_s: float,
+    reason: str,
+    *,
+    failure_count: int = 0,
+) -> None:
+    """Persist model cooldowns and recent failure penalties across launcher restarts."""
+    if not _MODEL_COOLDOWN_DISK_ENABLED or not model_id or (block_s <= 60.0 and failure_count <= 0):
         return
     try:
         _MODEL_COOLDOWN_CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
@@ -458,13 +478,24 @@ def _persist_model_cooldown_locked(model_id: str, block_s: float, reason: str) -
             except Exception:
                 existing = {}
         now_wall = time.time()
-        cleaned = {
-            k: v for k, v in existing.items()
-            if isinstance(v, dict) and float(v.get("until_epoch") or 0.0) > now_wall
-        }
+        cleaned: dict = {}
+        for k, v in existing.items():
+            if not isinstance(v, dict):
+                continue
+            unexpired_block = float(v.get("until_epoch") or 0.0) > now_wall
+            fc = int(v.get("failure_count") or 0)
+            lfe = float(v.get("last_failed_epoch") or 0.0)
+            recent_failure = fc > 0 and (now_wall - lfe) <= _MODEL_FAILURE_DECAY_SECONDS
+            if unexpired_block or recent_failure:
+                cleaned[k] = v
+        prev = cleaned.get(model_id) if isinstance(cleaned.get(model_id), dict) else {}
+        prev_until = float(prev.get("until_epoch") or 0.0)
+        new_until = (now_wall + float(block_s)) if block_s > 0 else prev_until
         cleaned[model_id] = {
-            "until_epoch": now_wall + float(block_s),
+            "until_epoch": max(prev_until, new_until),
             "reason": str(reason or "")[:240],
+            "failure_count": max(int(failure_count or 0), int(prev.get("failure_count") or 0)),
+            "last_failed_epoch": now_wall if failure_count > 0 else float(prev.get("last_failed_epoch") or now_wall),
         }
         tmp = _MODEL_COOLDOWN_CACHE_PATH.with_suffix(".tmp")
         tmp.write_text(json.dumps(cleaned, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -690,6 +721,47 @@ def _cancel_stalled_worker(project_root: str, job_id: str, reason: str) -> None:
             print(f"  [Worker 超时熔断] cancel_worker({job_id}) 异常（继续降级）: {exc}")
 
 
+def _record_model_failure_locked(model_id: str, reason: str) -> int:
+    """Increment and return recent failure count for model_id (caller holds _WORKER_DISPATCH_LOCK)."""
+    now = time.monotonic()
+    prev = _MODEL_FAILURE_PENALTIES.get(model_id)
+    if prev and (now - prev[1]) <= _MODEL_FAILURE_DECAY_SECONDS:
+        count = int(prev[0]) + 1
+    else:
+        count = 1
+    _MODEL_FAILURE_PENALTIES[model_id] = (count, now, str(reason or "")[:120])
+    return count
+
+
+def _get_model_failure_count_locked(model_id: str) -> int:
+    """Return active recent failure count for model_id (caller holds _WORKER_DISPATCH_LOCK)."""
+    prev = _MODEL_FAILURE_PENALTIES.get(model_id)
+    if not prev:
+        return 0
+    if (time.monotonic() - prev[1]) > _MODEL_FAILURE_DECAY_SECONDS:
+        _MODEL_FAILURE_PENALTIES.pop(model_id, None)
+        return 0
+    return int(prev[0])
+
+
+def _clear_model_failure_penalty(model_id: str | None) -> None:
+    """Clear recent failure penalty when a model completes a verified task."""
+    if not model_id:
+        return
+    with _WORKER_DISPATCH_LOCK:
+        _MODEL_FAILURE_PENALTIES.pop(model_id, None)
+        if _MODEL_COOLDOWN_DISK_ENABLED and _MODEL_COOLDOWN_CACHE_PATH.is_file():
+            try:
+                loaded = json.loads(_MODEL_COOLDOWN_CACHE_PATH.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict) and model_id in loaded:
+                    loaded.pop(model_id, None)
+                    tmp = _MODEL_COOLDOWN_CACHE_PATH.with_suffix(".tmp")
+                    tmp.write_text(json.dumps(loaded, ensure_ascii=False, indent=2), encoding="utf-8")
+                    tmp.replace(_MODEL_COOLDOWN_CACHE_PATH)
+            except Exception:
+                pass
+
+
 def _is_model_temporarily_unavailable(model_id: str) -> tuple[bool, float, str]:
     """Check whether a model is currently marked temporarily unavailable."""
     with _WORKER_DISPATCH_LOCK:
@@ -706,25 +778,28 @@ def _is_model_temporarily_unavailable(model_id: str) -> tuple[bool, float, str]:
 
 
 def _order_available_candidates(candidates: list[dict]) -> list[dict]:
-    """Return authorized candidates preferring currently healthy models first."""
-    healthy: list[dict] = []
-    short_cooldown: list[tuple[float, dict]] = []
-    long_blocked: list[tuple[float, dict]] = []
-    for item in candidates:
+    """Return authorized candidates preferring zero-failure healthy models first."""
+    healthy: list[tuple[int, int, dict]] = []
+    short_cooldown: list[tuple[int, float, int, dict]] = []
+    long_blocked: list[tuple[int, float, int, dict]] = []
+    for idx, item in enumerate(candidates):
         mid = str(item.get("model_id") or "")
         blocked, rem, _ = _is_model_temporarily_unavailable(mid)
+        with _WORKER_DISPATCH_LOCK:
+            fail_count = _get_model_failure_count_locked(mid)
         if not blocked:
-            healthy.append(item)
+            healthy.append((fail_count, idx, item))
         elif rem <= 65.0:
-            short_cooldown.append((rem, item))
+            short_cooldown.append((fail_count, rem, idx, item))
         else:
-            long_blocked.append((rem, item))
+            long_blocked.append((fail_count, rem, idx, item))
     if healthy:
-        # Only fall back to short-cooldown models after healthy ones; skip multi-hour blocked models when healthy ones exist.
-        return healthy + [pair[1] for pair in sorted(short_cooldown, key=lambda x: x[0])]
+        ordered_healthy = [pair[2] for pair in sorted(healthy, key=lambda x: (x[0], x[1]))]
+        ordered_short = [pair[3] for pair in sorted(short_cooldown, key=lambda x: (x[0], x[1], x[2]))]
+        return ordered_healthy + ordered_short
     if short_cooldown:
-        return [pair[1] for pair in sorted(short_cooldown, key=lambda x: x[0])]
-    return [pair[1] for pair in sorted(long_blocked, key=lambda x: x[0])]
+        return [pair[3] for pair in sorted(short_cooldown, key=lambda x: (x[0], x[1], x[2]))]
+    return [pair[3] for pair in sorted(long_blocked, key=lambda x: (x[0], x[1], x[2]))]
 
 
 def _note_worker_rate_limit(
@@ -734,22 +809,42 @@ def _note_worker_rate_limit(
     reason_code: str | None = None,
     remote_state: str | None = None,
 ) -> bool:
-    """Apply bounded per-model unavailability or global cooldown on provider rate-limiting."""
+    """Apply bounded per-model backoff/demotion or global cooldown on provider failures."""
     global _COOLDOWN_UNTIL_MONO
     text = str(error_text or "")
     info = _classify_worker_error(remote_state, text, reason_code)
     if info["category"] == "EMPTY_OUTPUT" and model_id:
-        block_s = float(info["model_unavailable_seconds"])
+        base_s = float(info["model_unavailable_seconds"])
         now = time.monotonic()
         with _WORKER_DISPATCH_LOCK:
+            fail_count = _record_model_failure_locked(model_id, "EMPTY_OUTPUT")
+            block_s = min(3600.0, base_s * (5 ** max(0, fail_count - 1)))
             _MODEL_UNAVAILABLE_UNTIL[model_id] = (now + block_s, "EMPTY_OUTPUT")
-            _persist_model_cooldown_locked(model_id, block_s, "EMPTY_OUTPUT")
+            _persist_model_cooldown_locked(model_id, block_s, "EMPTY_OUTPUT", failure_count=fail_count)
         print(
-            f"  [模型降级] 模型 {model_id} 返回空输出，进入 {block_s:.0f}s 模型级冷却；"
-            "本轮跳过该模型并切换其他已授权候选。"
+            f"  [模型降级] 模型 {model_id} 返回空输出/超时（近期第 {fail_count} 次），"
+            f"进入 {block_s:.0f}s 模型级冷却并下调优先级；本轮跳过该模型并切换其他已授权候选。"
+        )
+        return True
+    if info["category"] == "TRANSIENT_SERVICE" and model_id:
+        now = time.monotonic()
+        reason_label = str(reason_code or remote_state or "TRANSIENT_SERVICE")
+        with _WORKER_DISPATCH_LOCK:
+            fail_count = _record_model_failure_locked(model_id, reason_label)
+            block_s = min(1800.0, 60.0 * (2 ** max(0, fail_count - 1)))
+            _MODEL_UNAVAILABLE_UNTIL[model_id] = (now + block_s, text[:240] or reason_label)
+            _persist_model_cooldown_locked(model_id, block_s, text[:240] or reason_label, failure_count=fail_count)
+        print(
+            f"  [模型降级] 模型 {model_id} 发生瞬时服务异常（近期第 {fail_count} 次），"
+            f"进入 {block_s:.0f}s 冷却并下调优先级，优先尝试其他已授权模型。"
         )
         return True
     if info["category"] not in ("RATE_LIMIT_LONG", "RATE_LIMIT_TRANSIENT"):
+        if model_id:
+            reason_label = str(reason_code or remote_state or "FAILED")
+            with _WORKER_DISPATCH_LOCK:
+                fail_count = _record_model_failure_locked(model_id, reason_label)
+                _persist_model_cooldown_locked(model_id, 0.0, text[:240] or reason_label, failure_count=fail_count)
         return False
 
     now = time.monotonic()
@@ -757,8 +852,9 @@ def _note_worker_rate_limit(
         block_s = float(info["model_unavailable_seconds"])
         with _WORKER_DISPATCH_LOCK:
             if model_id:
+                fail_count = _record_model_failure_locked(model_id, "RATE_LIMIT_LONG")
                 _MODEL_UNAVAILABLE_UNTIL[model_id] = (now + block_s, text[:240])
-                _persist_model_cooldown_locked(model_id, block_s, text[:240])
+                _persist_model_cooldown_locked(model_id, block_s, text[:240], failure_count=fail_count)
                 _COOLDOWN_UNTIL_MONO = max(_COOLDOWN_UNTIL_MONO, now + 2.0)
             else:
                 try:
@@ -783,7 +879,9 @@ def _note_worker_rate_limit(
     with _WORKER_DISPATCH_LOCK:
         _COOLDOWN_UNTIL_MONO = max(_COOLDOWN_UNTIL_MONO, now + cooldown)
         if model_id:
+            fail_count = _record_model_failure_locked(model_id, "RATE_LIMIT_TRANSIENT")
             _MODEL_UNAVAILABLE_UNTIL[model_id] = (now + cooldown, text[:240])
+            _persist_model_cooldown_locked(model_id, 0.0, text[:240], failure_count=fail_count)
     print(f"  [节流保护] 检测到上游限流信号 ({model_id or 'global'})，进入 {cooldown:.1f}s 冷却期后再继续调度...")
     return True
 
