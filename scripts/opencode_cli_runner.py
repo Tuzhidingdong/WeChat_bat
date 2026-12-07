@@ -1518,7 +1518,11 @@ def inspect_cli_job_lifecycle(
             return {"state": "PROCESS_IDENTITY_UNKNOWN", "reason": f"process_creation_token_unavailable:{pid}", "job_id": job_id}
         if expected_token:
             if current_token != expected_token:
-                return {"state": "PROCESS_IDENTITY_UNKNOWN", "reason": f"process_creation_token_mismatch:{pid}", "job_id": job_id}
+                if pid in listed_processes:
+                    return {"state": "PROCESS_IDENTITY_UNKNOWN", "reason": f"process_creation_token_mismatch:{pid}", "job_id": job_id}
+                # OS recycled this PID after the historical process exited (different creation
+                # token and not running this job's command line); treat the old process as gone.
+                continue
         else:
             command_line = listed_processes.get(pid) or _process_command_line(pid)
             if not _job_command_line_matches(root, job_id, command_line):

@@ -88,12 +88,24 @@ class Issue55ProcessTreeReconciliationTests(unittest.TestCase):
             self.assertFalse(observed["artifact_ready"])
             self.assertFalse(observed["result_path_ready"])
 
-    def test_reused_pid_with_different_creation_token_fails_closed(self):
+    def test_reused_pid_with_different_creation_token_and_unrelated_process_is_dead(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)
             write_fake_cli_job(root, pid=101)
             with (
                 patch("scripts.opencode_cli_runner._list_job_processes", return_value={}),
+                patch("scripts.opencode_cli_runner._pid_running", return_value=True),
+                patch("scripts.opencode_cli_runner._process_start_token", return_value="windows:reused-pid"),
+            ):
+                observed = inspect_cli_job_lifecycle(root, JOB_ID)
+            self.assertEqual(observed["state"], "DEAD_NO_OUTPUT")
+
+    def test_mismatched_creation_token_on_listed_job_process_fails_closed(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            write_fake_cli_job(root, pid=101)
+            with (
+                patch("scripts.opencode_cli_runner._list_job_processes", return_value={101: f"python --state-dir /tmp/{JOB_ID}"}),
                 patch("scripts.opencode_cli_runner._pid_running", return_value=True),
                 patch("scripts.opencode_cli_runner._process_start_token", return_value="windows:reused-pid"),
             ):

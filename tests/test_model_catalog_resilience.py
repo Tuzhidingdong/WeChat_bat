@@ -60,6 +60,39 @@ class ModelCatalogResilienceTests(unittest.TestCase):
             self.assertEqual(len(snapshot.models), 1)
             self.assertEqual(len(calls), 3)
 
+    def test_load_model_catalog_retries_transient_empty_data_array(self):
+        calls = []
+
+        def runner(executable, arguments, **kwargs):
+            calls.append(arguments)
+            # Return empty data array across round 1 and 2; succeed on round 3.
+            if len(calls) <= 4:
+                return subprocess.CompletedProcess(
+                    [executable, *arguments],
+                    0,
+                    stdout=json.dumps({"data": []}),
+                    stderr="",
+                )
+            return subprocess.CompletedProcess(
+                [executable, *arguments],
+                0,
+                stdout=json.dumps({"data": [_sample_model()]}),
+                stderr="",
+            )
+
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            with patch.object(opencode_model_catalog.time, "sleep"):
+                snapshot = load_model_catalog(
+                    root / "models.json",
+                    project_root=root,
+                    cli_executable="opencode",
+                    cli_runner=runner,
+                )
+            self.assertEqual(snapshot.source, "live")
+            self.assertEqual(len(snapshot.models), 1)
+            self.assertEqual(len(calls), 5)
+
     def test_atomic_write_json_retries_transient_permission_error(self):
         real_replace = os.replace
         attempts = {"count": 0}

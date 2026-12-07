@@ -205,14 +205,28 @@ class LegacySidecarV2RecoveryIssue47Tests(unittest.TestCase):
         self.assertEqual(observation["state"], "ACTIVE_VERIFIED")
         self.assertEqual(observation["active_pids"], [2244])
 
-    def test_reused_supervisor_pid_is_unknown_and_not_recovered(self):
+    def test_reused_supervisor_pid_unrelated_process_is_treated_as_exited(self):
+        job_id, directory, record_path, *_ = self._job("1", text="A recovered translation.")
+        observation = self._inspect(
+            job_id,
+            alive={2244: True, 17540: False},
+            tokens={2244: "windows:reused-pid"},
+            listed={},
+        )
+        self.assertEqual(observation["state"], "COMPLETED_RESULT_RECOVERED")
+        self.assertEqual(
+            observation["result_sha256"],
+            hashlib.sha256(b"A recovered translation.").hexdigest(),
+        )
+
+    def test_mismatched_token_on_listed_job_process_stays_unknown(self):
         job_id, directory, record_path, *_ = self._job("1", text="not consumed")
         before = record_path.read_bytes()
         observation = self._inspect(
             job_id,
             alive={2244: True, 17540: False},
             tokens={2244: "windows:reused-pid"},
-            listed={},
+            listed={2244: f"python --state-dir /tmp/cli_jobs/{job_id}"},
         )
         self.assertEqual(observation["state"], "PROCESS_IDENTITY_UNKNOWN")
         self.assertIn("process_creation_token_mismatch", observation["reason"])

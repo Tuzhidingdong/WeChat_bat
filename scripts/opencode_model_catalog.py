@@ -224,8 +224,8 @@ def _query_project_models(
     timeout_seconds: int,
     cli_executable: str | None = None,
     cli_runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
-    max_attempts: int = 2,
-    retry_delay_seconds: float = 0.5,
+    max_attempts: int = 3,
+    retry_delay_seconds: float = 1.0,
 ) -> list[dict[str, Any]]:
     executable = _resolve_cli(cli_executable)
     query = urlencode({"location[directory]": str(project_root)})
@@ -271,13 +271,16 @@ def _query_project_models(
                 return _validate_models(data)
             except Exception as exc:
                 last_exc = exc
-        if (
-            round_index + 1 < attempts
-            and isinstance(last_exc, (RuntimeError, subprocess.TimeoutExpired, OSError))
-            and retry_delay_seconds > 0
-        ):
+        retryable = isinstance(last_exc, (RuntimeError, subprocess.TimeoutExpired, OSError)) or (
+            isinstance(last_exc, ValueError)
+            and (
+                "non-empty data array" in str(last_exc)
+                or "did not return valid JSON" in str(last_exc)
+            )
+        )
+        if round_index + 1 < attempts and retryable and retry_delay_seconds > 0:
             time.sleep(retry_delay_seconds)
-        elif not isinstance(last_exc, (RuntimeError, subprocess.TimeoutExpired, OSError)):
+        elif not retryable:
             break
     assert last_exc is not None
     raise last_exc
