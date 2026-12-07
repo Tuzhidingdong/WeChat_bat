@@ -480,9 +480,12 @@ def load_runtime_model_routes(
         timeout_seconds=int(catalog.get("timeout_seconds", 30)),
     )
     if snapshot.source != "live" or not snapshot.fetched_at:
+        warning = str(getattr(snapshot, "warning", "") or "").strip()
+        detail = f" Reason: {warning}" if warning else ""
         raise ModelCatalogError(
             "The live OpenCode project model catalogue could not be refreshed. "
             "A stale cached catalogue is retained for inspection only; Worker dispatch is blocked."
+            + detail
         )
 
     routes = {role: rank_models(snapshot.models, role, policy) for role in _MODEL_ROLES}

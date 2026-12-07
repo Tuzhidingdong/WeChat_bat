@@ -7,6 +7,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -116,7 +117,19 @@ def _atomic_write_json(path: Path, payload: Any) -> None:
             stream.write("\n")
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(temp_name, path)
+        for attempt in range(5):
+            try:
+                os.replace(temp_name, path)
+                return
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.05 * (attempt + 1))
+            except OSError as exc:
+                if getattr(exc, "winerror", None) in {5, 32} and attempt < 4:
+                    time.sleep(0.05 * (attempt + 1))
+                    continue
+                raise
     except Exception:
         try:
             os.unlink(temp_name)
@@ -211,49 +224,61 @@ def _query_project_models(
     timeout_seconds: int,
     cli_executable: str | None = None,
     cli_runner: Callable[..., subprocess.CompletedProcess[str]] | None = None,
+    max_attempts: int = 2,
+    retry_delay_seconds: float = 0.5,
 ) -> list[dict[str, Any]]:
     executable = _resolve_cli(cli_executable)
     query = urlencode({"location[directory]": str(project_root)})
     request_path = f"{API_PATH}?{query}"
     last_exc: Exception | None = None
-    for arguments in (
-        ["api", "--standalone", "GET", request_path],
-        ["api", "GET", request_path],
-    ):
-        try:
-            if cli_runner is not None:
-                completed = cli_runner(executable, arguments, timeout=timeout_seconds, cwd=project_root)
-            else:
-                environment = os.environ.copy()
-                environment["PWD"] = str(project_root)
-                completed = subprocess.run(
-                    _command(executable, arguments),
-                    cwd=str(project_root),
-                    env=environment,
-                    stdin=subprocess.DEVNULL,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
-                    encoding="utf-8",
-                    errors="replace",
-                    timeout=timeout_seconds,
-                    check=False,
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
-                )
-            if completed.returncode != 0:
-                detail = _redact((completed.stderr or "")[-1200:])
-                raise RuntimeError(
-                    "OpenCode project model API request failed"
-                    + (f": {detail}" if detail else f" (exit code {completed.returncode})")
-                )
+    attempts = max(1, int(max_attempts))
+    for round_index in range(attempts):
+        for arguments in (
+            ["api", "--standalone", "GET", request_path],
+            ["api", "GET", request_path],
+        ):
             try:
-                payload = json.loads(completed.stdout or "")
-            except json.JSONDecodeError as exc:
-                raise ValueError("OpenCode model API did not return valid JSON.") from exc
-            data = payload.get("data") if isinstance(payload, dict) else payload
-            return _validate_models(data)
-        except Exception as exc:
-            last_exc = exc
+                if cli_runner is not None:
+                    completed = cli_runner(executable, arguments, timeout=timeout_seconds, cwd=project_root)
+                else:
+                    environment = os.environ.copy()
+                    environment["PWD"] = str(project_root)
+                    completed = subprocess.run(
+                        _command(executable, arguments),
+                        cwd=str(project_root),
+                        env=environment,
+                        stdin=subprocess.DEVNULL,
+                        stdout=subprocess.PIPE,
+                        stderr=subprocess.PIPE,
+                        text=True,
+                        encoding="utf-8",
+                        errors="replace",
+                        timeout=timeout_seconds,
+                        check=False,
+                        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
+                    )
+                if completed.returncode != 0:
+                    detail = _redact((completed.stderr or "")[-1200:])
+                    raise RuntimeError(
+                        "OpenCode project model API request failed"
+                        + (f": {detail}" if detail else f" (exit code {completed.returncode})")
+                    )
+                try:
+                    payload = json.loads(completed.stdout or "")
+                except json.JSONDecodeError as exc:
+                    raise ValueError("OpenCode model API did not return valid JSON.") from exc
+                data = payload.get("data") if isinstance(payload, dict) else payload
+                return _validate_models(data)
+            except Exception as exc:
+                last_exc = exc
+        if (
+            round_index + 1 < attempts
+            and isinstance(last_exc, (RuntimeError, subprocess.TimeoutExpired, OSError))
+            and retry_delay_seconds > 0
+        ):
+            time.sleep(retry_delay_seconds)
+        elif not isinstance(last_exc, (RuntimeError, subprocess.TimeoutExpired, OSError)):
+            break
     assert last_exc is not None
     raise last_exc
 
