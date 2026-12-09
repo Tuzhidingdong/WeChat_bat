@@ -1949,6 +1949,14 @@ def _run_stage6_dedup_cycle(
                 "doi": old_doi,
             })
             slot_entry["last_failure_reason"] = dup_reason
+            avoid_titles = list(slot_entry.get("dedup_avoid_titles") or [])
+            if dup_art.get("title") and dup_art["title"] not in avoid_titles:
+                avoid_titles.append(str(dup_art["title"]).strip())
+            for match in re.findall(r"[《'\"]([^《》'\"]{6,80})[》'\"]", str(dup_reason or "")):
+                cleaned_m = match.strip()
+                if cleaned_m and cleaned_m not in avoid_titles:
+                    avoid_titles.append(cleaned_m)
+            slot_entry["dedup_avoid_titles"] = avoid_titles[-20:]
             _backup_slot_artifacts(run_dir, s, s_retry)
             for ext in ("md", "manifest.json"):
                 src_f = run_dir / f"slot{s}.{ext}"
@@ -1975,6 +1983,7 @@ def _run_stage6_dedup_cycle(
             except Exception:
                 _restore_slot_artifacts(run_dir, s, s_retry)
                 raise
+            replacement["dedup_avoid_titles"] = list(slot_entry.get("dedup_avoid_titles") or [])
             bundle_plan[s - 1] = replacement
             used_topics.add(str(replacement.get("topic_name", "")))
             slot_entry["retry_count"] = s_retry + 1

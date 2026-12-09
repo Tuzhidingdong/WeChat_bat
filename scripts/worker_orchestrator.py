@@ -9800,6 +9800,57 @@ def _extract_slot_source_metadata(slot_info: dict | None) -> dict:
     }
 
 
+def _collect_anti_reuse_titles(
+    slot_info: dict | None,
+    *,
+    max_related: int = 20,
+    max_recent: int = 15,
+    max_total: int = 30,
+) -> list[str]:
+    """Collect explicit rejected titles, topic-related full-history titles (all slots), and recent titles."""
+    info = slot_info if isinstance(slot_info, dict) else {}
+    seen: set[str] = set()
+    explicit_avoid: list[str] = []
+    for raw in info.get("dedup_avoid_titles") or []:
+        text = str(raw or "").strip()
+        if text and text not in seen:
+            seen.add(text)
+            explicit_avoid.append(text)
+
+    related_titles: list[str] = []
+    recent_titles: list[str] = []
+    try:
+        from scripts.dedup_checker import extract_salient_terms, load_ledger
+
+        recs = load_ledger().get("records", [])
+        query_text = " ".join(
+            str(info.get(k) or "")
+            for k in ("topic_name", "domain_tag", "pillar_name")
+        )
+        query_terms = extract_salient_terms(query_text) if query_text.strip() else set()
+        account_key = str(info.get("account_key") or "").strip()
+
+        for rec in reversed(recs):
+            title = str(rec.get("title") or "").strip()
+            if not title or title in seen:
+                continue
+            title_terms = extract_salient_terms(title) if query_terms else set()
+            if query_terms and (query_terms & title_terms) and len(related_titles) < max_related:
+                seen.add(title)
+                related_titles.append(title)
+                continue
+            if len(recent_titles) < max_recent:
+                rec_account = str(rec.get("account") or rec.get("account_key") or "").strip()
+                if not account_key or not rec_account or rec_account == account_key:
+                    seen.add(title)
+                    recent_titles.append(title)
+    except Exception:
+        pass
+
+    merged = [*explicit_avoid, *related_titles, *recent_titles]
+    return merged[:max_total]
+
+
 def _build_secondary_source_prompt_block(slot_info: dict | None) -> str:
     """Build grounded source context for secondary slots without fabricating missing fields."""
     info = slot_info or {}
@@ -10012,23 +10063,13 @@ def run_free_writer_worker(
     secondary_source_block = _build_secondary_source_prompt_block(slot_info) if slot_num != 1 else ""
     anti_reuse_block = ""
     if slot_num != 1:
-        recent_titles: list[str] = []
-        try:
-            from scripts.dedup_checker import load_ledger
-            recs = load_ledger().get("records", [])
-            for rec in reversed(recs):
-                if int(rec.get("slot") or 0) in (2, 3, 4) and rec.get("title"):
-                    recent_titles.append(str(rec["title"]).strip())
-                    if len(recent_titles) >= 12:
-                        break
-        except Exception:
-            pass
-        if recent_titles:
+        avoid_titles = _collect_anti_reuse_titles(slot_info)
+        if avoid_titles:
             anti_reuse_block = (
                 "\nANTI-DUPLICATION & FRESHNESS REQUIREMENT (MANDATORY):\n"
-                "- Write a genuinely NEW, independent article with a distinct case study, data focus, and section structure.\n"
-                "- Do NOT reuse, paraphrase, or mirror the title, outline, or core examples of these recently delivered articles:\n"
-                + "\n".join(f"  * {t}" for t in recent_titles[:8])
+                "- Write a genuinely NEW, independent article with a distinct sub-technique, material/software target, case study, and section structure.\n"
+                "- Do NOT reuse, paraphrase, or mirror the title, core method/tool, outline, or main examples of ANY of these previously delivered or rejected articles:\n"
+                + "\n".join(f"  * {t}" for t in avoid_titles)
                 + "\n"
             )
     slot_source_meta = _extract_slot_source_metadata(slot_info) if slot_num != 1 else {}
