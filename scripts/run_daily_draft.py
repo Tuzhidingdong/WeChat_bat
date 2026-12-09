@@ -912,7 +912,7 @@ def _load_dedup_state(run_dir: Path, run_id: str, account_name: str) -> dict:
     return {
         "run_id": run_id,
         "account": account_name,
-        "max_retries": 2,
+        "max_retries": 4,
         "status": "PENDING",
         "slots": {str(s): _default_slot_dedup_entry(s) for s in range(1, 5)},
         "updated_at": datetime.now().astimezone().isoformat(),
@@ -1907,7 +1907,7 @@ def _run_stage6_dedup_cycle(
     lease_file = run_dir / ".run-lease.json"
     articles_data = []
     worker_summary = {}
-    max_loop_rounds = (dedup_state.get("max_retries", 2) + 1) * 4
+    max_loop_rounds = (dedup_state.get("max_retries", 4) + 1) * 4
 
     def _replace_duplicate_slots(
         *,
@@ -1917,7 +1917,7 @@ def _run_stage6_dedup_cycle(
         dedup_round: int,
     ) -> None:
         _write_run_json(preflight_path, {"status": "FAIL", "articles": preflight})
-        max_r = int(dedup_state.get("max_retries", 2))
+        max_r = int(dedup_state.get("max_retries", 4))
         exhausted = [
             (art, reason) for art, reason in dup_articles
             if int(dedup_state["slots"][str(art["slot"])]["retry_count"]) >= max_r
@@ -2054,7 +2054,7 @@ def _run_stage6_dedup_cycle(
                 paper_bundle_path=bundle_json_path,
                 figures_cdn_map=fig_cdn_map,
                 writer_timeout=360,
-                reviewer_timeout=240,
+                reviewer_timeout=900,
                 checkpoint_store=run_store,
                 context_translation_enabled=bool(context_translation_enabled),
                 dual_channel_enabled=bool(dual_channel_enabled),

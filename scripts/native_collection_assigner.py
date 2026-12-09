@@ -199,8 +199,9 @@ def _find_visible_collection_matches(
     *,
     timeout_ms: int = 6000,
 ) -> list:
-    """Poll for visible option elements matching expected text without hanging on hidden DOM siblings."""
+    """Poll for visible option elements matching expected text until a unique match settles or timeout."""
     deadline = time.monotonic() + max(0.2, timeout_ms / 1000.0)
+    last_matches: list = []
     while True:
         candidates = page.locator(option_selector).filter(has_text=expected)
         exact_matches = [
@@ -208,10 +209,11 @@ def _find_visible_collection_matches(
             for candidate in candidates.all()
             if candidate.is_visible() and normalize_text(_read_locator(candidate)) == expected
         ]
-        if exact_matches:
+        last_matches = exact_matches
+        if len(exact_matches) == 1:
             return exact_matches
         if time.monotonic() >= deadline:
-            return []
+            return last_matches
         page.wait_for_timeout(150)
 
 
@@ -240,9 +242,9 @@ def _select_one_collection(page, selectors: dict, target: dict, unassigned_text:
     search.fill(expected, timeout=8000)
 
     exact_matches = _find_visible_collection_matches(page, option_selector, expected, timeout_ms=6000)
-    if not exact_matches:
-        # WeChat's Vue dropdown occasionally leaves options hidden after a fast fill or closes
-        # during animation; re-trigger input or re-open the picker once before failing.
+    if len(exact_matches) != 1:
+        # WeChat's Vue dropdown occasionally leaves options hidden or transiently unfiltered
+        # after a fast fill; re-trigger input or re-open the picker once before failing closed.
         if search.is_visible():
             search.click(timeout=3000)
             search.fill("", timeout=3000)

@@ -198,6 +198,27 @@ class NativeCollectionAssignerHardeningTests(unittest.TestCase):
                 "未加入合集",
             )
 
+    def test_find_visible_matches_waits_for_transient_duplicate_dropdown_to_settle(self) -> None:
+        polls = {"count": 0}
+        el1 = _FakeElement("深度综述", visible=True)
+        el2 = _FakeElement("深度综述", visible=True)
+
+        def get_options():
+            polls["count"] += 1
+            return [el1, el2] if polls["count"] == 1 else [el1]
+
+        page = _FakePage({"sel_option": get_options})
+        matches = nca._find_visible_collection_matches(page, "sel_option", "深度综述", timeout_ms=500)
+        self.assertEqual(len(matches), 1)
+        self.assertGreaterEqual(polls["count"], 2)
+
+    def test_find_visible_matches_returns_persistent_duplicates_for_fail_closed(self) -> None:
+        el1 = _FakeElement("深度综述", visible=True)
+        el2 = _FakeElement("深度综述", visible=True)
+        page = _FakePage({"sel_option": lambda: [el1, el2]})
+        matches = nca._find_visible_collection_matches(page, "sel_option", "深度综述", timeout_ms=200)
+        self.assertEqual(len(matches), 2)
+
 
 if __name__ == "__main__":
     unittest.main()
