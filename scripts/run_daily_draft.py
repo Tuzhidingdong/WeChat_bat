@@ -2063,7 +2063,7 @@ def _run_stage6_dedup_cycle(
                 paper_bundle_path=bundle_json_path,
                 figures_cdn_map=fig_cdn_map,
                 writer_timeout=360,
-                reviewer_timeout=900,
+                reviewer_timeout=480,
                 checkpoint_store=run_store,
                 context_translation_enabled=bool(context_translation_enabled),
                 dual_channel_enabled=bool(dual_channel_enabled),

@@ -711,14 +711,17 @@ class _WorkerActivityTracker:
         return None
 
 
-def _cancel_stalled_worker(project_root: str, job_id: str, reason: str) -> None:
+def _cancel_stalled_worker(project_root: str, job_id: str, reason: str) -> bool:
     print(f"  [Worker 超时熔断] job={job_id}: {reason}，正在终止卡死进程并切换下一模型...")
     cancel_fn = getattr(core.CLIENT, "cancel_worker", None)
     if callable(cancel_fn):
         try:
             cancel_fn(job_id=job_id, raw_root=project_root)
+            return True
         except Exception as exc:
             print(f"  [Worker 超时熔断] cancel_worker({job_id}) 异常（继续降级）: {exc}")
+            return False
+    return False
 
 
 def _record_model_failure_locked(model_id: str, reason: str) -> int:
@@ -8979,6 +8982,14 @@ def run_full_translation_worker(
                 state = None
                 terminal = {}
                 retry_delay = 1.0
+                watchdog = _WorkerProgressWatchdog(
+                    project_root,
+                    job_id,
+                    review_path,
+                    max_wall_seconds=max(float(timeout_seconds), 60.0),
+                )
+                stalled_reason: str | None = None
+                cancelled_for_fallback = False
                 while time.monotonic() < deadline:
                     try:
                         wait_result = core.CLIENT.wait_result(
@@ -9009,6 +9020,13 @@ def run_full_translation_worker(
                         break
                     if state == "outcome_unknown":
                         break
+                    stall_hit = watchdog.check_stall()
+                    if stall_hit and attempt_index < len(ordered_reviewers):
+                        stalled_reason = stall_hit
+                        cancelled_for_fallback = _cancel_stalled_worker(project_root, job_id, stall_hit)
+                        if cancelled_for_fallback:
+                            state = "interrupted"
+                        break
 
                 report_text = (
                     review_path.read_text(encoding="utf-8", errors="replace")
@@ -9019,6 +9037,31 @@ def run_full_translation_worker(
                     report_text = str(terminal.get("final_text") or terminal.get("output") or "")
                 usage = terminal.get("usage_so_far", terminal.get("usage", {}))
                 _reconcile_worker_usage(model_id, usage)
+
+                if state not in ("completed", "failed", "interrupted") and attempt_index < len(ordered_reviewers):
+                    stalled_reason = stalled_reason or f"REVIEWER_WALL_TIMEOUT ({int(timeout_seconds)}s)"
+                    cancelled_for_fallback = _cancel_stalled_worker(project_root, job_id, stalled_reason)
+                    if cancelled_for_fallback:
+                        state = "interrupted"
+
+                if cancelled_for_fallback:
+                    pending_review_job = None
+                    _note_worker_rate_limit(model_id, "EMPTY_OUTPUT")
+                    _atomic_write_json(review_job_path, {
+                        "state": "interrupted",
+                        "input_signature": review_input_signature,
+                        "shard_sha256": review_shard_sha256,
+                        "model_id": model_id,
+                        "job_id": job_id,
+                        "error": stalled_reason or "reviewer_timeout_fallback",
+                    })
+                    _record_model_attempt(
+                        project_root, "reviewer", model_id, job_id, "translation_review_timeout_fallback",
+                        attempt_started, catalog_source, candidate, usage,
+                    )
+                    last_error = stalled_reason or f"Reviewer timed out on {model_id}; switched to next model."
+                    print(f"  [翻译审核恢复] 模型 {model_id} 超时/卡滞（{last_error}），已终止并切换下一个审核模型...")
+                    continue
 
                 if state not in ("completed", "failed", "interrupted"):
                     _atomic_write_json(review_job_path, {

@@ -242,6 +242,23 @@ class Issue55ProcessTreeReconciliationTests(unittest.TestCase):
             self.assertNotEqual(saved["state"], "completed")
             self.assertEqual(audit["before_sha256"]["events"], hashlib.sha256(events_raw).hexdigest())
 
+            # Simulate a retry where reconciliation.json already exists and job/sidecar metadata
+            # changed (e.g. updated_at or partial finalization), while events.jsonl is unchanged:
+            # mark_cli_job_interrupted must remain idempotent instead of returning
+            # reconciliation_audit_identity_mismatch.
+            sidecar_retry = json.loads(sidecar_path.read_text(encoding="utf-8"))
+            sidecar_retry["updated_at"] = "2026-12-10T03:00:00+00:00"
+            sidecar_path.write_text(json.dumps(sidecar_retry, ensure_ascii=False, indent=2), encoding="utf-8")
+            retry_obs = dict(observation)
+            retry_obs["record"] = json.loads(record_path.read_text(encoding="utf-8"))
+            retry_obs["sidecar"] = sidecar_retry
+            retry_obs["record_sha256"] = hashlib.sha256(record_path.read_bytes()).hexdigest()
+            retry_obs["sidecar_sha256"] = hashlib.sha256(sidecar_path.read_bytes()).hexdigest()
+            with patch("scripts.opencode_cli_runner.inspect_cli_job_lifecycle", return_value=retry_obs):
+                second_result = mark_cli_job_interrupted(root, JOB_ID, retry_obs)
+            self.assertTrue(second_result["reconciled"])
+            self.assertEqual(second_result["state"], "interrupted")
+
 
 class Issue55SlotDecisionTests(unittest.TestCase):
     def write_intent(self, root: Path):

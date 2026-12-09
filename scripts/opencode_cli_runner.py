@@ -1773,6 +1773,41 @@ def mark_cli_job_interrupted(
     checked_at = _now()
     job_dir = root / "data" / "runtime" / "opencode" / "cli_jobs" / job_id
     audit_path = job_dir / "reconciliation.json"
+    if (
+        str(record.get("state") or "") == "interrupted"
+        and str(record.get("recovery_status") or "") == "INTERRUPTED_CONFIRMED"
+        and str(sidecar.get("recovery_status") or "") == "INTERRUPTED_CONFIRMED"
+        and audit_path.is_file()
+    ):
+        try:
+            saved_existing = json.loads(audit_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            return {"reconciled": False, "state": "outcome_unknown", "reason": "reconciliation_audit_unreadable"}
+        saved_events_sha = (
+            saved_existing.get("before_sha256", {}).get("events")
+            if isinstance(saved_existing.get("before_sha256"), dict)
+            else None
+        )
+        if (
+            saved_existing.get("job_id") == job_id
+            and saved_existing.get("reconciliation_type") == "DEAD_JOB_NO_OUTPUT"
+            and saved_existing.get("status") == "EVIDENCE_VERIFIED_RETIREMENT_DECISION"
+            and saved_existing.get("final_state") == "interrupted"
+            and saved_events_sha == current.get("events_sha256")
+        ):
+            return {
+                "reconciled": True,
+                "state": "interrupted",
+                "reason": "already_reconciled_dead_job_no_output",
+                "job_id": job_id,
+                "reconciliation_path": str(audit_path.resolve()),
+                "reconciled_at": str(
+                    saved_existing.get("checked_at")
+                    or record.get("recovery_checked_at")
+                    or checked_at
+                ),
+            }
+        return {"reconciled": False, "state": "outcome_unknown", "reason": "reconciliation_audit_identity_mismatch"}
     audit = {
         "schema_version": 1, "reconciliation_type": "DEAD_JOB_NO_OUTPUT",
         "status": "EVIDENCE_VERIFIED_RETIREMENT_DECISION", "job_id": job_id,
@@ -1811,7 +1846,15 @@ def mark_cli_job_interrupted(
             saved = json.loads(audit_path.read_text(encoding="utf-8"))
         except (OSError, UnicodeDecodeError, json.JSONDecodeError):
             return {"reconciled": False, "state": "outcome_unknown", "reason": "reconciliation_audit_unreadable"}
-        if any(saved.get(key) != audit.get(key) for key in ("job_id", "reconciliation_type", "status", "before_sha256")):
+        saved_events_sha = (
+            saved.get("before_sha256", {}).get("events")
+            if isinstance(saved.get("before_sha256"), dict)
+            else None
+        )
+        if (
+            any(saved.get(key) != audit.get(key) for key in ("job_id", "reconciliation_type", "status"))
+            or saved_events_sha != current.get("events_sha256")
+        ):
             return {"reconciled": False, "state": "outcome_unknown", "reason": "reconciliation_audit_identity_mismatch"}
     else:
         try:
