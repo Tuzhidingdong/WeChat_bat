@@ -107,6 +107,28 @@ class ModelFailureDemotionTests(unittest.TestCase):
                 ordered = [item["model_id"] for item in wo._order_available_candidates(candidates)]
                 self.assertEqual(ordered, ["m-fresh", "m-flaky"])
 
+    def test_worker_activity_tracker_and_cancel_stalled_worker_contract(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            review_path = Path(tmp) / "translation_review.md"
+            tracker = wo._WorkerActivityTracker(
+                project_root=tmp,
+                job_id="cli-test-reviewer",
+                artifact_path=review_path,
+                max_wall_seconds=480.0,
+            )
+            self.assertIsNone(tracker.check_stall(now=tracker.started_mono + 10.0))
+            hit = tracker.check_stall(now=tracker.started_mono + 500.0)
+            self.assertIsNotNone(hit)
+            self.assertIn("WORKER_", hit)
+
+            calls = []
+            with patch.object(wo.core.CLIENT, "cancel_worker", side_effect=lambda **kw: calls.append(kw), create=True):
+                self.assertTrue(wo._cancel_stalled_worker(tmp, "cli-test-reviewer", "timeout"))
+            self.assertEqual(len(calls), 1)
+
+            with patch.object(wo.core.CLIENT, "cancel_worker", side_effect=RuntimeError("boom"), create=True):
+                self.assertFalse(wo._cancel_stalled_worker(tmp, "cli-test-reviewer", "timeout"))
+
 
 if __name__ == "__main__":
     unittest.main()

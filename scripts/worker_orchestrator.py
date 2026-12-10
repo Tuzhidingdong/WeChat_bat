@@ -8982,10 +8982,10 @@ def run_full_translation_worker(
                 state = None
                 terminal = {}
                 retry_delay = 1.0
-                watchdog = _WorkerProgressWatchdog(
-                    project_root,
-                    job_id,
-                    review_path,
+                watchdog = _WorkerActivityTracker(
+                    project_root=project_root,
+                    job_id=job_id,
+                    artifact_path=review_path,
                     max_wall_seconds=max(float(timeout_seconds), 60.0),
                 )
                 stalled_reason: str | None = None
