@@ -9046,7 +9046,11 @@ def run_full_translation_worker(
 
                 if cancelled_for_fallback:
                     pending_review_job = None
-                    _note_worker_rate_limit(model_id, "EMPTY_OUTPUT")
+                    _note_worker_rate_limit(
+                        stalled_reason or "EMPTY_OUTPUT",
+                        model_id=model_id,
+                        reason_code="EMPTY_OUTPUT",
+                    )
                     _atomic_write_json(review_job_path, {
                         "state": "interrupted",
                         "input_signature": review_input_signature,
@@ -9325,13 +9329,21 @@ def run_full_translation_worker(
                     raise RuntimeError(
                         f"Translation Reviewer job {job_id} may still be active; preserve it and resume/reconcile the same job."
                     ) from exc
+                no_worker_dispatched = (
+                    "no worker was dispatched" in last_error.lower()
+                    or "no new worker was dispatched" in last_error.lower()
+                )
                 _atomic_write_json(review_job_path, {
-                    "state": "outcome_unknown", "input_signature": review_input_signature,
+                    "state": "pre_dispatch_blocked" if no_worker_dispatched else "outcome_unknown",
+                    "input_signature": review_input_signature,
                     "shard_sha256": review_shard_sha256,
-                    "model_id": model_id, "error": last_error,
+                    "model_id": model_id,
+                    "job_created": False if no_worker_dispatched else None,
+                    "error": last_error,
                 })
                 _record_model_attempt(
-                    project_root, "reviewer", model_id, None, "translation_review_start_outcome_unknown",
+                    project_root, "reviewer", model_id, None,
+                    "translation_review_pre_dispatch_blocked" if no_worker_dispatched else "translation_review_start_outcome_unknown",
                     attempt_started, catalog_source, candidate,
                 )
                 raise RuntimeError(

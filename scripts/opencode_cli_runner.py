@@ -1699,9 +1699,25 @@ def inspect_cli_job_lifecycle(
             output_errors.append("artifact_handoff_unreadable_or_invalid")
 
     state = str(record.get("state") or "outcome_unknown")
+    cancelled_by_controller = bool(record.get("cancelled_by_controller")) or (
+        state in {"interrupted", "cancelled"}
+        and str(record.get("error") or "").strip() == "Worker was cancelled by the local controller."
+    )
+    has_non_session_output_evidence = (
+        bool(final_text.strip())
+        or event_text_present
+        or events_error is not None
+        or bool(output_errors)
+    )
     if valid_output:
         observed_state = "COMPLETED_RESULT_RECOVERED"
         reason = "job_bound_terminal_result_and_sha_verified"
+    elif cancelled_by_controller and state in {"interrupted", "cancelled"}:
+        observed_state = "TERMINAL_" + state.upper()
+        reason = "controller_cancelled_job_has_no_verified_output"
+    elif state in {"failed", "interrupted", "cancelled"} and not has_non_session_output_evidence:
+        observed_state = "TERMINAL_" + state.upper()
+        reason = "terminal_job_has_no_output_and_no_live_process"
     elif output_evidence or state == "completed" or sidecar.get("remote_state") == "completed":
         observed_state = "DEAD_OUTPUT_AMBIGUOUS"
         reason = ";".join(output_errors) if output_errors else "output_evidence_not_job_bound"
@@ -3049,6 +3065,7 @@ class OpenCodeCLIClient:
         record["state"] = "interrupted"
         record["finished_at"] = _now()
         record["error"] = "Worker was cancelled by the local controller."
+        record["cancelled_by_controller"] = True
         _atomic_json(paths["record"], record)
         return {"job_id": job_id, "state": "interrupted", "terminated": True}
 

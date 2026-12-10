@@ -207,6 +207,56 @@ class Issue55ProcessTreeReconciliationTests(unittest.TestCase):
                 observed = inspect_cli_job_lifecycle(root, JOB_ID)
             self.assertEqual(observed["state"], "DEAD_OUTPUT_AMBIGUOUS")
 
+    def test_controller_cancelled_job_with_session_and_partial_text_releases_slot(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            job_dir, record, _sidecar, _events_raw = write_fake_cli_job(root, session_id="ses_cancelled_1")
+            events_path = job_dir / "events.jsonl"
+            events_path.write_text(
+                json.dumps({"type": "text", "part": {"text": "partial before cancel", "messageID": "msg"}}) + "\n",
+                encoding="utf-8",
+            )
+            record["state"] = "interrupted"
+            record["error"] = "Worker was cancelled by the local controller."
+            record["cancelled_by_controller"] = True
+            record["events_path"] = str(events_path.resolve())
+            (job_dir / "job.json").write_text(json.dumps(record), encoding="utf-8")
+            with (
+                patch("scripts.opencode_cli_runner._list_job_processes", return_value={}),
+                patch("scripts.opencode_cli_runner._pid_running", return_value=False),
+            ):
+                observed = inspect_cli_job_lifecycle(root, JOB_ID)
+                self.assertEqual(observed["state"], "TERMINAL_INTERRUPTED")
+                self.assertEqual(observed["reason"], "controller_cancelled_job_has_no_verified_output")
+
+                from scripts.opencode_cli_runner import OpenCodeCLIClient
+                client = OpenCodeCLIClient()
+                blocking = client._find_active_worker(
+                    root,
+                    role=record["role"],
+                    worker_slot=record["worker_slot"],
+                    model_id="opencode/next-fallback-model",
+                    input_signature=record["input_signature"],
+                    task_sha256="different_task_sha",
+                    agent_policy_sha256=record["agent_policy_sha256"],
+                    artifact_path=None,
+                    result_path=record.get("result_path"),
+                )
+                self.assertIsNone(blocking)
+
+    def test_terminal_interrupted_job_with_session_id_only_is_not_ambiguous(self):
+        with tempfile.TemporaryDirectory() as temp:
+            root = Path(temp)
+            job_dir, record, _sidecar, _events_raw = write_fake_cli_job(root, session_id="ses_interrupted_only")
+            record["state"] = "interrupted"
+            (job_dir / "job.json").write_text(json.dumps(record), encoding="utf-8")
+            with (
+                patch("scripts.opencode_cli_runner._list_job_processes", return_value={}),
+                patch("scripts.opencode_cli_runner._pid_running", return_value=False),
+            ):
+                observed = inspect_cli_job_lifecycle(root, JOB_ID)
+            self.assertEqual(observed["state"], "TERMINAL_INTERRUPTED")
+
     def test_retirement_writes_immutable_audit_and_interrupted_state(self):
         with tempfile.TemporaryDirectory() as temp:
             root = Path(temp)

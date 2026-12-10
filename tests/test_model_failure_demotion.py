@@ -129,6 +129,26 @@ class ModelFailureDemotionTests(unittest.TestCase):
             with patch.object(wo.core.CLIENT, "cancel_worker", side_effect=RuntimeError("boom"), create=True):
                 self.assertFalse(wo._cancel_stalled_worker(tmp, "cli-test-reviewer", "timeout"))
 
+    def test_note_worker_rate_limit_persists_under_model_id_not_reason_code(self):
+        with tempfile.TemporaryDirectory() as temp:
+            cache_file = Path(temp) / "model_cooldowns.json"
+            with patch.object(wo, "_MODEL_COOLDOWN_CACHE_PATH", cache_file):
+                with wo._WORKER_DISPATCH_LOCK:
+                    wo._MODEL_COOLDOWN_DISK_ENABLED = True
+                    wo._MODEL_COOLDOWN_DISK_LOADED = True
+                wo._note_worker_rate_limit(
+                    "WORKER_MAX_WALL_TIMEOUT (480s)",
+                    model_id="nvidia/minimaxai/minimax-m3.1-flash",
+                    reason_code="EMPTY_OUTPUT",
+                )
+                blocked, rem_s, reason = wo._is_model_temporarily_unavailable("nvidia/minimaxai/minimax-m3.1-flash")
+                self.assertTrue(blocked)
+                self.assertGreater(rem_s, 100.0)
+                self.assertEqual(reason, "EMPTY_OUTPUT")
+                saved = json.loads(cache_file.read_text(encoding="utf-8"))
+                self.assertIn("nvidia/minimaxai/minimax-m3.1-flash", saved)
+                self.assertNotIn("EMPTY_OUTPUT", saved)
+
 
 if __name__ == "__main__":
     unittest.main()
