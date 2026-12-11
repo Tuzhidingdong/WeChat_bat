@@ -538,6 +538,54 @@ class WebVpnDownloader:
                 return True
         return False
 
+    @staticmethod
+    def _build_rsc_webvpn_candidate_urls(
+        *,
+        base: str,
+        clean_doi: str,
+        landing_url: str,
+        response_url: str = "",
+        response_html: str = "",
+    ) -> List[str]:
+        """Build prioritized, deduplicated RSC PDF URLs through UCAS WebVPN."""
+        normalized_base = base if base.endswith("/") else f"{base}/"
+        effective_base_url = response_url or landing_url
+        urls: List[str] = []
+
+        def _add_candidate(raw_url: str) -> None:
+            text = (raw_url or "").strip()
+            if not text:
+                return
+            if re.match(r"^https?://pubs\.rsc\.org/", text, re.I):
+                resolved = re.sub(r"^https?://pubs\.rsc\.org/", normalized_base, text, count=1, flags=re.I)
+            else:
+                resolved = urljoin(effective_base_url, text)
+            if resolved and resolved not in urls:
+                urls.append(resolved)
+
+        if response_html:
+            for link in re.findall(r'href=["\']([^"\']*articlepdf[^"\']*)["\']', response_html, re.I):
+                _add_candidate(link)
+            for meta_pat in (
+                r'<meta[^>]+name=["\']citation_pdf_url["\'][^>]+content=["\']([^"\']+)["\']',
+                r'<meta[^>]+content=["\']([^"\']+)["\'][^>]+name=["\']citation_pdf_url["\']',
+            ):
+                for link in re.findall(meta_pat, response_html, re.I):
+                    _add_candidate(link)
+
+        if response_url and re.search(r"/article(?:landing|html)/", response_url, re.I):
+            _add_candidate(re.sub(r"/article(?:landing|html)/", "/articlepdf/", response_url, count=1, flags=re.I))
+
+        if "/" in clean_doi:
+            suffix = clean_doi.split("/", 1)[1].strip().lower()
+            m = re.match(r"^([cd])(\d)([a-z]{2})[0-9a-z]+$", suffix)
+            if m:
+                decade_prefix, year_digit, journal = m.group(1), int(m.group(2)), m.group(3)
+                year = (2020 if decade_prefix == "d" else 2010) + year_digit
+                _add_candidate(f"{normalized_base}en/content/articlepdf/{year}/{journal}/{suffix}")
+
+        return urls
+
     def download_via_webvpn(self, doi: str) -> Optional[bytes]:
         """Downloads subscription PDF via UCAS WebVPN proxy endpoints."""
         if not self.ensure_session() or self.session is None:
@@ -564,13 +612,29 @@ class WebVpnDownloader:
             candidate_urls.append(f"{base}doi/pdf/{clean_doi}")
         elif pub == "rsc":
             landing_url = f"{base}doi/{clean_doi}"
+            resp_url = ""
+            resp_html = ""
             try:
-                r = self.session.get(landing_url, timeout=25)
-                pdf_links = re.findall(r'href=["\']([^"\']*articlepdf[^"\']*)["\']', r.text, re.I)
-                if pdf_links:
-                    candidate_urls.append(urljoin(landing_url, pdf_links[0]))
+                r = self.session.get(landing_url, timeout=25, allow_redirects=True)
+                if r.status_code == 401:
+                    self._trip_auth_expired("HTTP 401 Unauthorized on RSC landing")
+                    return None
+                if self._is_webvpn_login_response(r):
+                    self._trip_auth_expired("Redirected to WebVPN login page on RSC landing")
+                    return None
+                resp_url = str(getattr(r, "url", "") or "")
+                resp_html = str(getattr(r, "text", "") or "")
             except Exception:
                 pass
+            candidate_urls.extend(
+                self._build_rsc_webvpn_candidate_urls(
+                    base=base,
+                    clean_doi=clean_doi,
+                    landing_url=landing_url,
+                    response_url=resp_url,
+                    response_html=resp_html,
+                )
+            )
 
         for u in candidate_urls:
             try:
