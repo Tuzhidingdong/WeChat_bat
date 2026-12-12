@@ -36,6 +36,7 @@ from scripts.worker_orchestrator import (
 from scripts.literature_harvester import LiteratureHarvester, is_whitelisted_journal
 from scripts.literature_pdf_extractor import EXTRACTOR_VERSION, LiteraturePdfExtractor
 from scripts.literature_typesetter import (
+    EDITORIAL_COVER_STYLE_VERSION,
     account_short_key,
     make_head_cover,
     make_sub_cover,
@@ -582,6 +583,7 @@ def _run_daily_pipeline_impl(
     assets_manifest_path = run_dir / "uploaded_assets_manifest.json"
     asset_signature = run_store.signature({
         "contract": "asset-stage-v4-hash-verified-reuse", "account": account_name, "run_date": today_str,
+        "cover_style": EDITORIAL_COVER_STYLE_VERSION,
         "doi": doi, "paper_meta": paper_meta,
         "use_api_draft": bool(use_api_draft),
         "bundle_sha256": file_sha256(bundle_json_path),

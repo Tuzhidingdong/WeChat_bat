@@ -25,6 +25,12 @@ except ImportError:  # Keep deterministic caption utilities importable without b
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from scripts.editorial_cover_renderer import (
+    EDITORIAL_COVER_STYLE_VERSION,
+    render_editorial_head_cover,
+    render_editorial_sub_cover,
+)
+
 FONT_PATH = "C:/Windows/Fonts/msyh.ttc"
 COVERS_DIR = Path("data/covers")
 COVERS_DIR.mkdir(parents=True, exist_ok=True)
@@ -37,7 +43,14 @@ def count_chinese_chars(text: str) -> int:
 def account_short_key(account_name: str) -> str:
     return "guoke" if "guoke" in account_name else "chenghue"
 
-def make_head_cover(
+def _load_pillow_font(size: int):
+    try:
+        return ImageFont.truetype(FONT_PATH, size)
+    except OSError:
+        return ImageFont.load_default()
+
+
+def _make_head_cover_pillow(
     out_path: Path,
     account_name: str,
     journal_tag: str,
@@ -45,7 +58,7 @@ def make_head_cover(
     headline_line2: str,
     meta_line: str
 ) -> Path:
-    """Generates a 900x383 (2.35:1) dedicated head cover for Slot 1."""
+    """Legacy Pillow 900x383 fallback renderer (used only if editorial renderer fails)."""
     W, H = 900, 383
     is_guoke = "guoke" in account_name
     bg_color = "#0b231d" if is_guoke else "#0a192f"
@@ -67,10 +80,10 @@ def make_head_cover(
     draw.rectangle([(0, 0), (W, 8)], fill=accent_bar)
     draw.rectangle([(16, 16), (W - 16, H - 16)], outline=border_col, width=2)
 
-    font_tag = ImageFont.truetype(FONT_PATH, 19)
-    font_title = ImageFont.truetype(FONT_PATH, 28)
-    font_sub = ImageFont.truetype(FONT_PATH, 23)
-    font_meta = ImageFont.truetype(FONT_PATH, 18)
+    font_tag = _load_pillow_font(19)
+    font_title = _load_pillow_font(28)
+    font_sub = _load_pillow_font(23)
+    font_meta = _load_pillow_font(18)
 
     pill_w = min(820, max(380, int(len(journal_tag) * 12 + 48)))
     draw.rounded_rectangle([(48, 28), (48 + pill_w, 64)], radius=6, fill=pill_bg, outline=accent_bar, width=1)
@@ -85,7 +98,39 @@ def make_head_cover(
     im.save(str(out_path), "PNG")
     return out_path
 
-def make_sub_cover(
+def make_head_cover(
+    out_path: Path,
+    account_name: str,
+    journal_tag: str,
+    headline_line1: str,
+    headline_line2: str,
+    meta_line: str
+) -> Path:
+    """Generates a 900x383 (2.35:1) dedicated warm-tone editorial head cover for Slot 1.
+
+    Automatically falls back to the legacy Pillow renderer if headless HTML rendering fails.
+    """
+    try:
+        return render_editorial_head_cover(
+            out_path=out_path,
+            account_name=account_name,
+            journal_tag=journal_tag,
+            headline_line1=headline_line1,
+            headline_line2=headline_line2,
+            meta_line=meta_line,
+        )
+    except Exception as exc:
+        print(f"  [CoverFallback] Editorial head cover failed ({exc}); falling back to Pillow.")
+        return _make_head_cover_pillow(
+            out_path=out_path,
+            account_name=account_name,
+            journal_tag=journal_tag,
+            headline_line1=headline_line1,
+            headline_line2=headline_line2,
+            meta_line=meta_line,
+        )
+
+def _make_sub_cover_pillow(
     out_path: Path,
     account_name: str,
     category_label: str,
@@ -93,7 +138,7 @@ def make_sub_cover(
     sub_text: str,
     source_tag: str
 ) -> Path:
-    """Generates a 500x500 (1:1) dedicated square cover for Secondary Slots 2-4."""
+    """Legacy Pillow 500x500 fallback renderer (used only if editorial renderer fails)."""
     W, H = 500, 500
     is_guoke = "guoke" in account_name
     bg_color = "#091f1a" if is_guoke else "#0b1626"
@@ -111,10 +156,10 @@ def make_sub_cover(
     draw.rectangle([(0, 0), (W, 6)], fill=accent_bar)
     draw.rectangle([(12, 12), (W - 12, H - 12)], outline=border_color, width=2)
 
-    font_tag = ImageFont.truetype(FONT_PATH, 19)
-    font_category = ImageFont.truetype(FONT_PATH, 23)
-    font_heading = ImageFont.truetype(FONT_PATH, 32)
-    font_sub = ImageFont.truetype(FONT_PATH, 22)
+    font_tag = _load_pillow_font(19)
+    font_category = _load_pillow_font(23)
+    font_heading = _load_pillow_font(32)
+    font_sub = _load_pillow_font(22)
 
     draw.rounded_rectangle([(36, 40), (235, 82)], radius=6, fill=border_color, outline=accent_bar, width=1)
     draw.text((48, 47), f"【 {category_label[:6]} 】", font=font_category, fill="#ffffff")
@@ -130,6 +175,38 @@ def make_sub_cover(
     out_path.parent.mkdir(parents=True, exist_ok=True)
     im.save(str(out_path), "PNG")
     return out_path
+
+def make_sub_cover(
+    out_path: Path,
+    account_name: str,
+    category_label: str,
+    heading_text: str,
+    sub_text: str,
+    source_tag: str
+) -> Path:
+    """Generates a 500x500 (1:1) dedicated warm-tone editorial square cover for Slots 2-4.
+
+    Automatically falls back to the legacy Pillow renderer if headless HTML rendering fails.
+    """
+    try:
+        return render_editorial_sub_cover(
+            out_path=out_path,
+            account_name=account_name,
+            category_label=category_label,
+            heading_text=heading_text,
+            sub_text=sub_text,
+            source_tag=source_tag,
+        )
+    except Exception as exc:
+        print(f"  [CoverFallback] Editorial sub cover failed ({exc}); falling back to Pillow.")
+        return _make_sub_cover_pillow(
+            out_path=out_path,
+            account_name=account_name,
+            category_label=category_label,
+            heading_text=heading_text,
+            sub_text=sub_text,
+            source_tag=source_tag,
+        )
 
 def _match_uploaded_file_item(
     latest_items: List[Dict[str, Any]],
