@@ -4430,13 +4430,24 @@ def _execute_translation_attempt(
                 f"Translator job {job_id} may still be active after an exception ({orig_exc_summary}); "
                 "resume this exact job instead of dispatching a duplicate."
             ) from exc
+        is_pre_submission_block = (
+            getattr(exc, "job_created", None) is False
+            and getattr(exc, "subprocess_started", None) is False
+        )
         _atomic_write_json(progress_path, {
             "schema_version": 1, "asset_name": asset_name,
             "prompt_version": TRANSLATION_PROMPT_VERSION,
-            "chunks": new_records + [{**starting_record, "state": "outcome_unknown"}],
+            "chunks": new_records + [{
+                **starting_record,
+                "state": "dispatch_blocked" if is_pre_submission_block else "outcome_unknown",
+                "job_created": False if is_pre_submission_block else starting_record.get("job_created"),
+                "subprocess_started": False if is_pre_submission_block else starting_record.get("subprocess_started"),
+                "remote_error": orig_exc_summary[:500],
+            }],
         })
         _record_model_attempt(
-            project_root, "translator", model_id, None, "start_outcome_unknown",
+            project_root, "translator", model_id, None,
+            "dispatch_blocked" if is_pre_submission_block else "start_outcome_unknown",
             attempt_started, catalog_source, candidate,
         )
         raise RuntimeError(
@@ -10621,11 +10632,21 @@ Do not use shell commands or write files."""
                 })
                 _record_model_attempt(project_root, "writer", model_id, job_id, "outcome_unknown", attempt_started, catalog_source, candidate)
                 return {"success": False, "error": f"Writer job {job_id} may still be active; resume this exact job instead of dispatching a duplicate."}
+            is_pre_submission_block = (
+                getattr(e, "job_created", None) is False
+                and getattr(e, "subprocess_started", None) is False
+            )
             _atomic_write_json(job_state_path, {
-                "state": "outcome_unknown", "input_signature": resume_signature,
+                "state": "dispatch_blocked" if is_pre_submission_block else "outcome_unknown",
+                "input_signature": resume_signature,
                 "model_id": model_id, "slot": slot_num, "error": last_error,
+                **({"job_created": False, "subprocess_started": False} if is_pre_submission_block else {}),
             })
-            _record_model_attempt(project_root, "writer", model_id, None, "start_outcome_unknown", attempt_started, catalog_source, candidate)
+            _record_model_attempt(
+                project_root, "writer", model_id, None,
+                "dispatch_blocked" if is_pre_submission_block else "start_outcome_unknown",
+                attempt_started, catalog_source, candidate,
+            )
             raise RuntimeError(
                 f"Writer dispatch for Slot {slot_num} raised before returning a job_id; inspect the saved local CLI job record before any retry."
             ) from e
@@ -11277,11 +11298,21 @@ Rules:
                 })
                 _record_model_attempt(project_root, "reviewer", model_id, job_id, "outcome_unknown", attempt_started, catalog_source, candidate)
                 return {"success": False, "error": f"Reviewer job {job_id} may still be active; resume this exact job instead of dispatching a duplicate."}
+            is_pre_submission_block = (
+                getattr(e, "job_created", None) is False
+                and getattr(e, "subprocess_started", None) is False
+            )
             _atomic_write_json(job_state_path, {
-                "state": "outcome_unknown", "input_signature": resume_signature,
+                "state": "dispatch_blocked" if is_pre_submission_block else "outcome_unknown",
+                "input_signature": resume_signature,
                 "model_id": model_id, "error": last_error,
+                **({"job_created": False, "subprocess_started": False} if is_pre_submission_block else {}),
             })
-            _record_model_attempt(project_root, "reviewer", model_id, None, "start_outcome_unknown", attempt_started, catalog_source, candidate)
+            _record_model_attempt(
+                project_root, "reviewer", model_id, None,
+                "dispatch_blocked" if is_pre_submission_block else "start_outcome_unknown",
+                attempt_started, catalog_source, candidate,
+            )
             raise RuntimeError(
                 "Reviewer dispatch raised before returning a job_id; inspect the saved local CLI job record before any retry."
             ) from e

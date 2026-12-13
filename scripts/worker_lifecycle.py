@@ -360,15 +360,11 @@ def reconcile_chunk_intent(
                         submission_stage=STAGE_UNKNOWN,
                         evidence="different-identity result was preserved in its Job directory, but its output path overlaps this intent",
                     )
-                elif not persist_observed_job_result(root, observation):
-                    return ReconciliationDecision(
-                        action=ACTION_BLOCK_UNKNOWN,
-                        reason="COMPLETED_OLD_JOB_RESULT_PRESERVATION_FAILED",
-                        job_id=observed_id,
-                        reconciled_state="outcome_unknown",
-                        submission_stage=STAGE_UNKNOWN,
-                        evidence="verified old result could not be preserved in its own Job directory without overwriting existing files",
-                    )
+                else:
+                    # Different identity and non-overlapping output paths:
+                    # best-effort preservation in its own Job directory; never
+                    # block an unrelated new intent if old staging was consumed.
+                    persist_observed_job_result(root, observation)
             elif observed_state == "DEAD_OUTPUT_AMBIGUOUS":
                 if same_identity or _cli_job_output_conflicts_intent(record, observed_record):
                     return ReconciliationDecision(

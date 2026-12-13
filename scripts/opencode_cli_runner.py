@@ -1712,9 +1712,12 @@ def inspect_cli_job_lifecycle(
     if valid_output:
         observed_state = "COMPLETED_RESULT_RECOVERED"
         reason = "job_bound_terminal_result_and_sha_verified"
-    elif cancelled_by_controller and state in {"interrupted", "cancelled"}:
+    elif cancelled_by_controller and state in {"failed", "interrupted", "cancelled"}:
         observed_state = "TERMINAL_" + state.upper()
         reason = "controller_cancelled_job_has_no_verified_output"
+    elif state == "interrupted" and str(record.get("recovery_status") or "") == "INTERRUPTED_CONFIRMED":
+        observed_state = "TERMINAL_INTERRUPTED"
+        reason = "previously_reconciled_interrupted_job"
     elif state in {"failed", "interrupted", "cancelled"} and not has_non_session_output_evidence:
         observed_state = "TERMINAL_" + state.upper()
         reason = "terminal_job_has_no_output_and_no_live_process"
@@ -2196,6 +2199,32 @@ class OpenCodeCLIClient:
                     f"worker slot {worker_slot!r} remains blocked."
                 )
             observation = inspect_cli_job_lifecycle(root, job_id)
+            if (
+                observation.get("state") == "DEAD_OUTPUT_AMBIGUOUS"
+                and isinstance(observation.get("record"), dict)
+                and isinstance(observation.get("sidecar"), dict)
+                and str(observation["record"].get("state") or "") in {"starting", "running"}
+                and str(observation["sidecar"].get("remote_state") or "") in {"completed", "failed", "cancelled"}
+                and isinstance(observation["sidecar"].get("child_exit_code"), int)
+                and not isinstance(observation["sidecar"].get("child_exit_code"), bool)
+                and not _job_output_paths_conflict(
+                    observation["record"],
+                    expected_artifact=expected_artifact,
+                    expected_result=expected_result,
+                )
+                and not (
+                    observation["record"].get("result_path")
+                    and Path(str(observation["record"]["result_path"])).exists()
+                )
+            ):
+                # Process tree is already confirmed dead and sidecar reached a
+                # terminal state while job.json stayed stale ('running'/'starting').
+                # Reconcile job.json once from sidecar + events before slot checks.
+                try:
+                    self._refresh(root, job_id)
+                    observation = inspect_cli_job_lifecycle(root, job_id)
+                except Exception:
+                    pass
             if observation.get("state") in {"DEAD_NO_OUTPUT", "DEAD_OUTPUT_AMBIGUOUS"}:
                 observation = recover_cli_job_session_export(root, observation)
             if observation.get("state") == "PROCESS_IDENTITY_UNKNOWN":
@@ -2282,15 +2311,19 @@ class OpenCodeCLIClient:
                     output_conflicts = _job_output_paths_conflict(
                         record, expected_artifact=expected_artifact, expected_result=expected_result
                     )
-                    if not persist_observed_job_result(root, observation):
-                        raise OpenCodeCLIError(
-                            f"Completed CLI Job {job_id} was verified but its result could not be preserved in its own Job directory. No Worker was dispatched."
-                        )
                     if output_conflicts:
+                        if not persist_observed_job_result(root, observation):
+                            raise OpenCodeCLIError(
+                                f"Completed CLI Job {job_id} was verified but its result could not be preserved in its own Job directory. No Worker was dispatched."
+                            )
                         raise OpenCodeCLIError(
                             f"Completed CLI Job {job_id} has a verified result for a different identity, "
                             "but its output path overlaps this request. The Job-local evidence was preserved; no output was overwritten."
                         )
+                    # Different identity and non-overlapping output paths: best-effort
+                    # job-local preservation; never block an unrelated new dispatch
+                    # because an older attempt's staging file was already consumed.
+                    persist_observed_job_result(root, observation)
             elif state in {"TERMINAL_FAILED", "TERMINAL_INTERRUPTED", "TERMINAL_CANCELLED"}:
                 continue
 
@@ -2537,18 +2570,24 @@ class OpenCodeCLIClient:
         except ValueError as exc:
             raise ModelNotAuthorizedError(role_key, model_id, str(exc), auth_context) from exc
 
-        existing = self._find_active_worker(
-            root,
-            role=str(role),
-            worker_slot=str(worker_slot),
-            model_id=str(model_id),
-            input_signature=input_signature,
-            task_sha256=task_sha256,
-            agent_policy_sha256=agent_policy_sha256,
-            artifact_path=artifact_target,
-            result_path=result_target,
-            requested_session_id=requested_session_id,
-        )
+        try:
+            existing = self._find_active_worker(
+                root,
+                role=str(role),
+                worker_slot=str(worker_slot),
+                model_id=str(model_id),
+                input_signature=input_signature,
+                task_sha256=task_sha256,
+                agent_policy_sha256=agent_policy_sha256,
+                artifact_path=artifact_target,
+                result_path=result_target,
+                requested_session_id=requested_session_id,
+            )
+        except OpenCodeCLIError as exc:
+            # Raised strictly before any new CLI Job directory or subprocess was created.
+            exc.job_created = False
+            exc.subprocess_started = False
+            raise
         if existing is not None:
             return existing
 
@@ -3014,7 +3053,26 @@ class OpenCodeCLIClient:
         if process is None or process.poll() is not None:
             paths, record = self._refresh(root, job_id)
             state = str(record.get("state") or "outcome_unknown")
-            if state in TERMINAL_STATES or state == "outcome_unknown":
+            if state == "completed":
+                return {"job_id": job_id, "state": state, "terminated": False}
+            if state in {"failed", "interrupted"}:
+                if not record.get("cancelled_by_controller"):
+                    record["cancelled_by_controller"] = True
+                    _atomic_json(paths["record"], record)
+                return {"job_id": job_id, "state": state, "terminated": False}
+            if state == "outcome_unknown":
+                if (
+                    not _pid_running(pid)
+                    and not record.get("final_text_sha256")
+                    and isinstance(record.get("exit_code"), int)
+                    and not isinstance(record.get("exit_code"), bool)
+                ):
+                    record["state"] = "interrupted"
+                    record["finished_at"] = record.get("finished_at") or _now()
+                    record["error"] = record.get("error") or "Worker was cancelled by the local controller."
+                    record["cancelled_by_controller"] = True
+                    _atomic_json(paths["record"], record)
+                    return {"job_id": job_id, "state": "interrupted", "terminated": False}
                 return {"job_id": job_id, "state": state, "terminated": False}
             if _pid_running(pid) and not _recorded_pid_matches(record):
                 record["state"] = "outcome_unknown"
