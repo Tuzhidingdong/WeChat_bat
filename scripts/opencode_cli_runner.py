@@ -3128,6 +3128,101 @@ class OpenCodeCLIClient:
         return {"job_id": job_id, "state": "interrupted", "terminated": True}
 
 
+def archive_stale_dead_cli_jobs(
+    project_root: str | Path,
+    *,
+    max_age_hours: float = 24.0,
+    now_ts: float | None = None,
+    pid_running_fn: Any = None,
+) -> dict[str, Any]:
+    """Move-only archival of confirmed-dead CLI Job directories older than `max_age_hours`.
+
+    Safety invariants:
+    - Never deletes evidence; moves directories intact into
+      `data/runtime/opencode/cli_jobs_archive/auto_<YYYYMMDD>/<job_id>`.
+    - Never moves any job whose process tree is active (`ACTIVE_VERIFIED`) or
+      unverifiable (`PROCESS_IDENTITY_UNKNOWN`).
+    - Never moves any job modified within `max_age_hours`.
+    """
+    root = Path(project_root).resolve()
+    jobs_root = root / "data" / "runtime" / "opencode" / "cli_jobs"
+    summary: dict[str, Any] = {
+        "archived": [],
+        "skipped_recent": [],
+        "skipped_active": [],
+        "skipped_unknown": [],
+        "archive_dir": None,
+    }
+    if not jobs_root.is_dir():
+        return summary
+
+    current_ts = float(time.time() if now_ts is None else now_ts)
+    cutoff_ts = current_ts - max(0.0, float(max_age_hours)) * 3600.0
+    date_tag = datetime.fromtimestamp(current_ts, tz=timezone.utc).strftime("%Y%m%d")
+    archive_base = root / "data" / "runtime" / "opencode" / "cli_jobs_archive" / f"auto_{date_tag}"
+
+    archivable_states = {
+        "TERMINAL_FAILED",
+        "TERMINAL_INTERRUPTED",
+        "TERMINAL_CANCELLED",
+        "DEAD_NO_OUTPUT",
+        "DEAD_OUTPUT_AMBIGUOUS",
+        "COMPLETED_RESULT_RECOVERED",
+    }
+
+    try:
+        entries = sorted(jobs_root.iterdir())
+    except OSError:
+        return summary
+
+    for job_dir in entries:
+        if not job_dir.is_dir():
+            continue
+        job_id = job_dir.name
+        if not _JOB_ID_RE.fullmatch(job_id):
+            continue
+
+        # Check newest modification timestamp across the directory and its files.
+        newest_mtime = 0.0
+        try:
+            newest_mtime = max(newest_mtime, job_dir.stat().st_mtime)
+            for child in job_dir.iterdir():
+                try:
+                    newest_mtime = max(newest_mtime, child.stat().st_mtime)
+                except OSError:
+                    continue
+        except OSError:
+            summary["skipped_unknown"].append(job_id)
+            continue
+
+        if newest_mtime > cutoff_ts:
+            summary["skipped_recent"].append(job_id)
+            continue
+
+        observation = inspect_cli_job_lifecycle(root, job_id, pid_running_fn=pid_running_fn)
+        obs_state = str(observation.get("state") or "PROCESS_IDENTITY_UNKNOWN")
+        if obs_state == "ACTIVE_VERIFIED":
+            summary["skipped_active"].append(job_id)
+            continue
+        if obs_state not in archivable_states:
+            summary["skipped_unknown"].append(job_id)
+            continue
+
+        try:
+            archive_base.mkdir(parents=True, exist_ok=True)
+            target = archive_base / job_id
+            if target.exists():
+                target = archive_base / f"{job_id}_{int(current_ts)}"
+            shutil.move(str(job_dir), str(target))
+            summary["archived"].append(job_id)
+            summary["archive_dir"] = str(archive_base)
+        except OSError:
+            summary["skipped_unknown"].append(job_id)
+            continue
+
+    return summary
+
+
 CLIENT = OpenCodeCLIClient()
 core = type("OpenCodeCLI", (), {"CLIENT": CLIENT, "__file__": __file__})()
 

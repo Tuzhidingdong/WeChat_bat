@@ -171,6 +171,8 @@ def extract_meta_from_markdown(md_text: str, fallback_title: str) -> tuple[str, 
     if not digest:
         digest = body_md[:100].replace("#", "").replace("\n", " ").strip()
     title = truncate_wechat_title(title, 58)
+    if len(title) < 4:
+        title = truncate_wechat_title(fallback_title, 58)
     return title, digest[:120], body_md
 
 
@@ -856,6 +858,17 @@ def run_daily_pipeline(
             # Acquire the process lease before inspecting interruption state so a
             # second invocation cannot mark a live run as interrupted.
             run_store.mark_interrupted()
+        else:
+            try:
+                from scripts.opencode_cli_runner import archive_stale_dead_cli_jobs
+                arch_res = archive_stale_dead_cli_jobs(Path.cwd(), max_age_hours=24.0)
+                if arch_res.get("archived"):
+                    print(
+                        f"[CLI Job Archive] Archived {len(arch_res['archived'])} stale dead job(s) (>24h) "
+                        f"to {arch_res.get('archive_dir')}"
+                    )
+            except Exception as arch_exc:
+                print(f"[CLI Job Archive] Non-fatal archival check skipped: {arch_exc}")
         try:
             return _run_daily_pipeline_impl(
                 account_name,

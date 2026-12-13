@@ -657,8 +657,59 @@ def _translate_clause_to_zh(en_text: str) -> str:
     return txt
 
 
-def truncate_wechat_title(title: str, max_len: int = 58) -> str:
-    """Truncates a WeChat article title safely to <= `max_len` chars without leaving unclosed parentheses or broken words."""
+_TITLE_META_PREFIX_RE = re.compile(
+    r"^(?:#+\s*|(?:\*\*|__|`|\"|'|“|‘)\s*)*"
+    r"(?:article\s+draft|wechat\s+(?:article|title|draft)|markdown\s+title|"
+    r"draft\s+title|draft|title|headline|文章标题|推文标题|推送标题|微信标题|标题|草稿)"
+    r"(?:\*\*|__)?\s*[:：\-—|]\s*(?:\*\*|__)?\s*",
+    re.IGNORECASE,
+)
+
+_MIXED_ENG_SUFFIX_RE = re.compile(
+    r"^(?P<prefix>.+?)\s*(?:·|•|\||——|—|\s+-\s+|[：:])\s*(?P<suffix>[A-Za-z0-9][A-Za-z0-9\s,;:'\"()\-/\.&]+)$"
+)
+
+
+def sanitize_wechat_title(title: str, max_len: int = 58) -> str:
+    """Deterministically clean LLM draft/meta prefixes and leaked raw English title suffixes."""
+    t = re.sub(r"\s+", " ", (title or "").strip())
+    if not t:
+        return ""
+    # Strip wrapping markdown bold/code markers and repeated LLM meta prefixes
+    # such as 'Article Draft: ...', 'Title: ...', '草稿：...'.
+    for _ in range(3):
+        t = re.sub(r"^\*{1,2}(.+?)\*{1,2}$", r"\1", t).strip()
+        t = re.sub(r"^`(.+?)`$", r"\1", t).strip()
+        cleaned = _TITLE_META_PREFIX_RE.sub("", t).strip()
+        if cleaned == t:
+            break
+        t = cleaned
+    t = t.strip("“”\"'` ")
+
+    # Strip leaked raw English paper/news title appended after a Chinese headline,
+    # e.g. '学术生态观察与青年科研成长 · Development of hybrid inorganic oxyhalide'.
+    # Keep short scientific acronyms/journal tags (<= 2 English words).
+    m = _MIXED_ENG_SUFFIX_RE.match(t)
+    if m:
+        prefix = m.group("prefix").strip(" ·•|—-：:")
+        suffix = m.group("suffix").strip()
+        prefix_cjk = len(re.findall(r"[\u4e00-\u9fff]", prefix))
+        suffix_cjk = len(re.findall(r"[\u4e00-\u9fff]", suffix))
+        suffix_en_words = re.findall(r"[A-Za-z]{2,}", suffix)
+        if prefix_cjk >= 6 and suffix_cjk == 0 and len(suffix_en_words) >= 3:
+            t = prefix
+
+    # If the entire title is still an untranslated English paper headline
+    # (>= 4 English words and < 4 Chinese chars), synthesize a clean Chinese headline.
+    total_cjk = len(re.findall(r"[\u4e00-\u9fff]", t))
+    total_en_words = re.findall(r"[A-Za-z]{2,}", t)
+    if total_cjk < 4 and len(total_en_words) >= 4:
+        t = synthesize_pure_zh_headline(t)
+
+    return _truncate_wechat_title_raw(t, max_len=max_len)
+
+
+def _truncate_wechat_title_raw(title: str, max_len: int = 58) -> str:
     t = re.sub(r"\s+", " ", (title or "").strip())
     if len(t) <= max_len:
         return t
@@ -675,6 +726,11 @@ def truncate_wechat_title(title: str, max_len: int = 58) -> str:
         else:
             cut = cut[:max_len - 1] + "）"
     return cut
+
+
+def truncate_wechat_title(title: str, max_len: int = 58) -> str:
+    """Sanitizes and safely truncates a WeChat article title to <= `max_len` chars."""
+    return sanitize_wechat_title(title, max_len=max_len)
 
 
 def synthesize_pure_zh_headline(title_en: str, abstract_en: str = "", is_guoke: bool = True) -> str:

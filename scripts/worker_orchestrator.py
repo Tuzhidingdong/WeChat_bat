@@ -834,7 +834,8 @@ def _note_worker_rate_limit(
         reason_label = str(reason_code or remote_state or "TRANSIENT_SERVICE")
         with _WORKER_DISPATCH_LOCK:
             fail_count = _record_model_failure_locked(model_id, reason_label)
-            block_s = min(1800.0, 60.0 * (2 ** max(0, fail_count - 1)))
+            # Ramp aggressively on repeated timeouts/stalls: 60s -> 240s -> 960s -> 3600s.
+            block_s = min(3600.0, 60.0 * (4 ** max(0, fail_count - 1)))
             _MODEL_UNAVAILABLE_UNTIL[model_id] = (now + block_s, text[:240] or reason_label)
             _persist_model_cooldown_locked(model_id, block_s, text[:240] or reason_label, failure_count=fail_count)
         print(
@@ -883,8 +884,14 @@ def _note_worker_rate_limit(
         _COOLDOWN_UNTIL_MONO = max(_COOLDOWN_UNTIL_MONO, now + cooldown)
         if model_id:
             fail_count = _record_model_failure_locked(model_id, "RATE_LIMIT_TRANSIENT")
-            _MODEL_UNAVAILABLE_UNTIL[model_id] = (now + cooldown, text[:240])
-            _persist_model_cooldown_locked(model_id, 0.0, text[:240], failure_count=fail_count)
+            model_block_s = min(1800.0, cooldown * (3 ** max(0, fail_count - 1)))
+            _MODEL_UNAVAILABLE_UNTIL[model_id] = (now + model_block_s, text[:240])
+            _persist_model_cooldown_locked(
+                model_id,
+                model_block_s if fail_count >= 2 else 0.0,
+                text[:240],
+                failure_count=fail_count,
+            )
     print(f"  [节流保护] 检测到上游限流信号 ({model_id or 'global'})，进入 {cooldown:.1f}s 冷却期后再继续调度...")
     return True
 
