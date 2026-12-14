@@ -16,6 +16,7 @@ import re
 import sys
 import os
 import argparse
+import hashlib
 import json
 from pathlib import Path
 from datetime import datetime
@@ -35,12 +36,14 @@ from scripts.worker_orchestrator import (
 )
 from scripts.literature_harvester import LiteratureHarvester, is_whitelisted_journal
 from scripts.literature_pdf_extractor import EXTRACTOR_VERSION, LiteraturePdfExtractor
+from scripts.editorial_cover_renderer import split_article_title_for_cover
 from scripts.literature_typesetter import (
     EDITORIAL_COVER_STYLE_VERSION,
     account_short_key,
     make_head_cover,
     make_sub_cover,
     stage_and_upload_account_assets,
+    upload_cover_assets,
     verify_grounding_assertions,
     synthesize_pure_zh_headline,
     truncate_wechat_title,
@@ -570,43 +573,27 @@ def _run_daily_pipeline_impl(
     # Keep bundle_plan.json as the immutable selector output recorded in source_context.json.
     # paper_dir/DOI enrichment and the display defaults above are derived in memory only.
 
-    # Local cover generation (part of Stage 4/8) followed by Stage 5/8 CDN upload.
+    # Stage 4/8 & 5/8: stage and upload extracted paper figures first.
+    # Cover generation & upload runs AFTER Stage 6 produces the final sanitized Chinese titles
+    # so cover headlines and real paper figures always match each published article.
     acc_short = account_short_key(account_name)
     doi_slug = slugify(doi)
     covers_dir = run_dir / "staged_covers"
     covers_dir.mkdir(parents=True, exist_ok=True)
-    cover_files = {
-        "slot1": covers_dir / f"cover_head_{acc_short}_{doi_slug}_{date_compact}_v2.png"
-    }
-    for slot in range(2, 5):
-        plan_item = bundle_plan[slot - 1]
-        pillar = plan_item.get("collection_pillar_id") or "scientific_agents"
-        cover_files[f"slot{slot}"] = covers_dir / f"cover_sub_{acc_short}_s{slot}_{pillar}_{doi_slug}_{date_compact}.png"
     assets_manifest_path = run_dir / "uploaded_assets_manifest.json"
     asset_signature = run_store.signature({
-        "contract": "asset-stage-v4-hash-verified-reuse", "account": account_name, "run_date": today_str,
-        "cover_style": EDITORIAL_COVER_STYLE_VERSION,
+        "contract": "asset-stage-v5-figures-only", "account": account_name, "run_date": today_str,
         "doi": doi, "paper_meta": paper_meta,
         "use_api_draft": bool(use_api_draft),
         "bundle_sha256": file_sha256(bundle_json_path),
-        "cover_names": {key: path.name for key, path in cover_files.items()},
     })
 
     def _assets_manifest_is_valid(candidate: Any) -> bool:
         if not isinstance(candidate, dict):
             return False
-        covers_map = candidate.get("covers")
         figs_map = candidate.get("figures_cdn")
-        if not isinstance(covers_map, dict) or not isinstance(figs_map, dict):
+        if not isinstance(figs_map, dict):
             return False
-        for slot_key, cover_path in cover_files.items():
-            entry = covers_map.get(slot_key)
-            if not isinstance(entry, dict):
-                return False
-            if not entry.get("file_id") or not entry.get("cdn_url"):
-                return False
-            if entry.get("cover_name") != cover_path.name:
-                return False
         for fig in bundle.get("figures", []):
             fid = str(int(fig.get("fig_id", fig.get("fig_num", 0))))
             if not figs_map.get(fid) and not figs_map.get(int(fid)):
@@ -622,76 +609,33 @@ def _run_daily_pipeline_impl(
             reusable_assets = True
 
     if reusable_assets:
-        print("  [Resume] Reusing hash-verified cover/figure files and uploaded WeChat CDN manifest (no duplicate upload).")
-        print(f"[阶段 4/8] PDF 和图片素材处理 -> 成功 (复用检查点) | 当前账号: {account_name} | 封面: 4 张, 论文插图: {len(bundle.get('figures', []))} 张")
-        print(f"[阶段 5/8] 素材上传 -> 成功 (复用检查点) | 当前账号: {account_name} | 已校验素材: {len(assets_manifest.get('all_assets', {}))} 项")
+        print("  [Resume] Reusing hash-verified paper figure files and uploaded WeChat CDN manifest (no duplicate upload).")
+        print(f"[阶段 4/8] PDF 和图片素材处理 -> 成功 (复用检查点) | 当前账号: {account_name} | 论文插图: {len(bundle.get('figures', []))} 张 (封面将在阶段 6 生成真实标题后渲染)")
+        print(f"[阶段 5/8] 素材上传 -> 成功 (复用检查点) | 当前账号: {account_name} | 已校验插图素材: {len(assets_manifest.get('figures_cdn', {}))} 项")
     else:
         run_store.start_stage(
             "ASSET_GENERATION_UPLOAD", asset_signature,
-            {"account": account_name, "remote_media_reconciliation": True},
+            {"account": account_name, "remote_media_reconciliation": True, "deferred_covers": True},
         )
-        if doi == "10.1038/s41467-024-45990-w":
-            make_head_cover(
-                out_path=cover_files["slot1"], account_name=account_name,
-                journal_tag=f"Nature Communications (2024) | DOI: {doi}",
-                headline_line1="原位调控单原子钴配位场破缺电子对称性",
-                headline_line2="Cl-Co-N4 动态重构实现超高效氧还原与锌空电池",
-                meta_line="中国科大国家同步辐射实验室刘庆华 / 中南大学潘军团队",
-            )
-        elif doi == "10.1038/s41467-024-47101-1":
-            make_head_cover(
-                out_path=cover_files["slot1"], account_name=account_name,
-                journal_tag=f"Nature Communications (2024) | DOI: {doi}",
-                headline_line1="构筑单一 [0001] 取向锌负极消除晶格错配",
-                headline_line2="零错配 ~ABABAB~ 持续同质外延实现长寿命水系锌电池",
-                meta_line="中南大学周江、梁叔全 / 中科院金属所李江旭团队",
-            )
-        else:
-            journal = paper_meta.get("journal", "Nature Portfolio")
-            year = paper_meta.get("year", 2026)
-            headline = synthesize_pure_zh_headline(
-                paper_meta.get("title", ""), bundle.get("abstract", ""),
-                is_guoke=("guoke" in account_name),
-            )
-            institution = (paper_meta.get("institutions") or ["国际前沿科研团队"])[0]
-            author = (paper_meta.get("authors") or ["通讯作者"])[-1]
-            make_head_cover(
-                out_path=cover_files["slot1"], account_name=account_name,
-                journal_tag=f"{journal[:22]} ({year}) | {doi}",
-                headline_line1=headline[:22] or "顶刊最新前沿成果深度直译精读",
-                headline_line2=headline[22:48] or "多模态原位谱学与原子级微观构效关系解析",
-                meta_line=f"{institution[:18]} {author}团队",
-            )
-        for slot in range(2, 5):
-            item = bundle_plan[slot - 1]
-            pillar = item.get("collection_pillar_id") or "scientific_agents"
-            make_sub_cover(
-                out_path=cover_files[f"slot{slot}"], account_name=account_name,
-                category_label=(item.get("domain_tag") or "前沿专栏")[:6],
-                heading_text=(item.get("pillar_name") or "前沿科研进展")[:12],
-                sub_text=(item.get("domain_tag") or "深度技术解析")[:17],
-                source_tag=f"TOPIC: {item.get('pillar_id', pillar).upper()}",
-            )
-
-        print(f"[阶段 4/8] PDF 和图片素材处理 -> 成功 | 当前账号: {account_name} | 封面: 4 张, 论文插图: {len(bundle.get('figures', []))} 张")
-        print(f"\n[阶段 5/8] 素材上传 | 当前账号: {account_name} | 处理文章数: {len(bundle_plan)} 篇")
+        print(f"[阶段 4/8] PDF 和图片素材处理 -> 成功 | 当前账号: {account_name} | 论文插图: {len(bundle.get('figures', []))} 张 (封面将在阶段 6 生成真实标题后渲染)")
+        print(f"\n[阶段 5/8] 素材上传 | 当前账号: {account_name} | 待上传论文插图: {len(bundle.get('figures', []))} 张")
         assets_manifest = stage_and_upload_account_assets(
             account_name=account_name, doi_slug=doi_slug, date_compact=date_compact,
-            bundle_path=bundle_json_path, cover_files=cover_files,
+            bundle_path=bundle_json_path, cover_files={},
             use_api_draft=bool(use_api_draft),
         )
         _write_run_json(assets_manifest_path, assets_manifest)
-        asset_outputs = [assets_manifest_path, *cover_files.values()]
+        asset_outputs = [assets_manifest_path]
         standard_figures = bundle_json_path.parent / "standard_figures"
         if standard_figures.is_dir():
             asset_outputs.extend(p for p in standard_figures.glob("*.png") if p.is_file())
         run_store.complete_stage(
             "ASSET_GENERATION_UPLOAD", asset_signature, asset_outputs,
-            {"manifest_path": str(assets_manifest_path), "covers": len(assets_manifest.get("covers", {})),
+            {"manifest_path": str(assets_manifest_path), "covers": 0,
              "figures": len(assets_manifest.get("figures_cdn", {})),
              "remote_media_reconciled": True},
         )
-        print(f"[阶段 5/8] 素材上传 -> 成功 | 当前账号: {account_name} | 已上传/校验素材: {len(assets_manifest.get('all_assets', {}))} 项")
+        print(f"[阶段 5/8] 素材上传 -> 成功 | 当前账号: {account_name} | 已上传/校验插图素材: {len(assets_manifest.get('figures_cdn', {}))} 项")
     fig_cdn_map = {int(key): value for key, value in assets_manifest["figures_cdn"].items()}
 
     renew_candidate_reservations(run_store.run_id)
@@ -715,6 +659,144 @@ def _run_daily_pipeline_impl(
         dual_channel_enabled=features["dual_channel_enabled"],
     )
     print(f"[阶段 6/8] 文章审核与排版 -> 成功 | 当前账号: {account_name} | 审核与去重通过: {len(articles_data)}/{len(articles_data)} 篇")
+
+    # Post-Stage-6: Render Scheme-A covers bound to each article's real sanitized Chinese title
+    # and Stage-2 extracted hero paper figure, then upload & attach them before Stage 7 draft delivery.
+    def _select_hero_figure_path() -> Optional[Path]:
+        figs_sorted = sorted(bundle.get("figures", []), key=lambda f: int(f.get("fig_id", 999)))
+        std_dir = bundle_json_path.parent / "standard_figures"
+        for fig in figs_sorted:
+            fid_num = int(fig.get("fig_id", 0))
+            std_candidate = std_dir / f"paper_{acc_short}_{doi_slug}_{date_compact}_fig{fid_num}.png"
+            if std_candidate.is_file():
+                return std_candidate
+            raw_p = Path(str(fig.get("local_path") or ""))
+            if raw_p and not raw_p.is_absolute():
+                raw_p = (Path.cwd() / raw_p).resolve()
+            if raw_p.is_file():
+                return raw_p
+        return None
+
+    hero_figure_path = _select_hero_figure_path()
+    hero_figure_sha = file_sha256(hero_figure_path) if hero_figure_path and hero_figure_path.is_file() else "none"
+    final_titles = [str(a.get("title") or "").strip() for a in articles_data]
+    title_hash6 = hashlib.sha256(
+        json.dumps([EDITORIAL_COVER_STYLE_VERSION, hero_figure_sha, final_titles], ensure_ascii=False).encode("utf-8")
+    ).hexdigest()[:6]
+
+    cover_files = {
+        "slot1": covers_dir / f"cover_head_{acc_short}_{doi_slug}_{date_compact}_v3_{title_hash6}.png"
+    }
+    for slot in range(2, 5):
+        plan_item = bundle_plan[slot - 1]
+        pillar = plan_item.get("collection_pillar_id") or "scientific_agents"
+        cover_files[f"slot{slot}"] = (
+            covers_dir / f"cover_sub_{acc_short}_s{slot}_{pillar}_{doi_slug}_{date_compact}_v3_{title_hash6}.png"
+        )
+
+    cover_signature = run_store.signature({
+        "contract": "cover-post-stage6-v1",
+        "account": account_name,
+        "cover_style": EDITORIAL_COVER_STYLE_VERSION,
+        "doi": doi,
+        "hero_figure_sha256": hero_figure_sha,
+        "titles": final_titles,
+        "use_api_draft": bool(use_api_draft),
+        "cover_names": {k: p.name for k, p in cover_files.items()},
+    })
+
+    def _covers_manifest_is_valid(candidate: Any) -> bool:
+        if not isinstance(candidate, dict):
+            return False
+        covers_map = candidate.get("covers")
+        if not isinstance(covers_map, dict):
+            return False
+        for slot_key, c_path in cover_files.items():
+            entry = covers_map.get(slot_key)
+            if not isinstance(entry, dict):
+                return False
+            if not entry.get("file_id") or not entry.get("cdn_url"):
+                return False
+            if entry.get("cover_name") != c_path.name:
+                return False
+        return True
+
+    if run_store.can_reuse_stage("COVER_GENERATION_UPLOAD", cover_signature) and _covers_manifest_is_valid(assets_manifest):
+        covers_resolved = assets_manifest["covers"]
+        print(f"  [Resume] Reusing title-bound Scheme-A covers ({len(covers_resolved)}/4).")
+    else:
+        run_store.start_stage(
+            "COVER_GENERATION_UPLOAD",
+            cover_signature,
+            {"account": account_name, "cover_style": EDITORIAL_COVER_STYLE_VERSION, "hero_figure": str(hero_figure_path or "")},
+        )
+        journal = paper_meta.get("journal", "Nature Portfolio")
+        year = paper_meta.get("year", 2026)
+        institution = (paper_meta.get("institutions") or ["国际前沿科研团队"])[0]
+        author = (paper_meta.get("authors") or ["通讯作者"])[-1]
+
+        _, head_main, head_sub = split_article_title_for_cover(
+            articles_data[0]["title"],
+            fallback_sub=articles_data[0].get("digest", ""),
+            is_head=True,
+        )
+        make_head_cover(
+            out_path=cover_files["slot1"],
+            account_name=account_name,
+            journal_tag=f"{journal[:24]} ({year}) · {doi}",
+            headline_line1=head_main,
+            headline_line2=head_sub,
+            meta_line=f"{institution[:18]} {author}团队",
+            hero_figure_path=hero_figure_path,
+        )
+
+        for slot in range(2, 5):
+            article = articles_data[slot - 1]
+            item = bundle_plan[slot - 1]
+            pillar = item.get("collection_pillar_id") or "scientific_agents"
+            badge_hint, sub_main, sub_desc = split_article_title_for_cover(
+                article["title"],
+                fallback_sub=article.get("digest") or item.get("domain_tag") or "原创深度解析",
+                is_head=False,
+            )
+            cat_label = badge_hint or (item.get("pillar_name") or item.get("domain_tag") or "前沿专栏")[:8]
+            make_sub_cover(
+                out_path=cover_files[f"slot{slot}"],
+                account_name=account_name,
+                category_label=cat_label,
+                heading_text=sub_main,
+                sub_text=sub_desc,
+                source_tag=f"{item.get('pillar_id', pillar).upper()}",
+            )
+
+        covers_resolved = upload_cover_assets(
+            account_name=account_name,
+            cover_files=cover_files,
+            fig_cdn_map=fig_cdn_map,
+            use_api_draft=bool(use_api_draft),
+        )
+        assets_manifest["covers"] = covers_resolved
+        assets_manifest.setdefault("all_assets", {}).update(
+            {entry["cover_name"]: entry for entry in covers_resolved.values()}
+        )
+        _write_run_json(assets_manifest_path, assets_manifest)
+        run_store.complete_stage(
+            "COVER_GENERATION_UPLOAD",
+            cover_signature,
+            [assets_manifest_path, *cover_files.values()],
+            {"covers": len(covers_resolved), "hero_figure": str(hero_figure_path or "")},
+        )
+        print(f"  [封面绑定与上传] 已按阶段 6 真实标题 + 原文插图生成并上传 4 张 Scheme-A 封面 (hero={hero_figure_path.name if hero_figure_path else 'vector-fallback'})")
+
+    # Attach finalized title-bound covers onto articles_data and persist prepared_articles.json
+    for article in articles_data:
+        slot_key = f"slot{article['slot']}"
+        cover_entry = covers_resolved[slot_key]
+        article["file_id"] = cover_entry["file_id"]
+        article["cdn_url"] = cover_entry["cdn_url"]
+        article["cover_name"] = cover_entry["cover_name"]
+    prepared_path = run_dir / "prepared_articles.json"
+    _write_run_json(prepared_path, articles_data)
 
     # Stage 7/8 & 8/8: remote draft creation and post-save read-back verification.
     renew_candidate_reservations(run_store.run_id)
@@ -2242,7 +2324,9 @@ def _run_stage6_dedup_cycle(
                 title, digest, body_md = extract_meta_from_markdown(markdown, plan_item.get("topic_name", f"Slot {slot}"))
                 pillar_id = extract_collection_pillar_id(markdown, plan_item.get("collection_pillar_id"))
                 html_body = render(body_md, metadata={"account_key": account_name, "pillar_id": pillar_id})
-                cover = assets_manifest["covers"][f"slot{slot}"]
+                cover = (assets_manifest.get("covers") or {}).get(f"slot{slot}") or {
+                    "file_id": "", "cdn_url": "", "cover_name": "",
+                }
                 article_doi = doi if slot == 1 else plan_item.get("doi", "")
                 bundle_ref = str(bundle_json_path) if slot == 1 else ""
                 taxonomy_pillar = "literature_translation" if slot == 1 else plan_item.get("pillar_id", pillar_id)

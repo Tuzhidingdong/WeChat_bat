@@ -104,9 +104,10 @@ def make_head_cover(
     journal_tag: str,
     headline_line1: str,
     headline_line2: str,
-    meta_line: str
+    meta_line: str,
+    hero_figure_path: Optional[Path | str] = None,
 ) -> Path:
-    """Generates a 900x383 (2.35:1) dedicated warm-tone editorial head cover for Slot 1.
+    """Generates a 900x383 (2.35:1) Scheme-A magazine head cover for Slot 1.
 
     Automatically falls back to the legacy Pillow renderer if headless HTML rendering fails.
     """
@@ -118,6 +119,7 @@ def make_head_cover(
             headline_line1=headline_line1,
             headline_line2=headline_line2,
             meta_line=meta_line,
+            hero_figure_path=hero_figure_path,
         )
     except Exception as exc:
         print(f"  [CoverFallback] Editorial head cover failed ({exc}); falling back to Pillow.")
@@ -254,47 +256,17 @@ def validate_uploaded_assets_isolation(
         seen_fig_urls[url] = fid_num
 
 
-def stage_and_upload_account_assets(
+def _upload_media_files_to_wechat(
     account_name: str,
-    doi_slug: str,
-    date_compact: str,
-    bundle_path: Path,
-    cover_files: Dict[str, Path],
+    files_to_upload: List[Path],
     use_api_draft: bool = False,
-) -> Dict[str, Any]:
-    """Stages all 1..N figures with immutable naming and uploads all covers + figures to WeChat.
-
-    - use_api_draft=False (default): uploads/reconciles via authenticated Edge CDP material library.
-    - use_api_draft=True: uploads via WeChat Official Account API (no browser/CDP). Uses
-      /cgi-bin/material/add_material for permanent image materials; returns media_id as file_id
-      and material URL as cdn_url for downstream draft construction.
-    """
-    bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
-    figures = sorted(bundle.get("figures", []), key=lambda f: int(f["fig_id"]))
-    acc_short = account_short_key(account_name)
-
-    stage_dir = bundle_path.parent / "standard_figures"
-    stage_dir.mkdir(parents=True, exist_ok=True)
-    for old_f in stage_dir.glob("*.png"):
-        try:
-            old_f.unlink()
-        except OSError:
-            pass
-
-    staged_figs: List[Tuple[int, Path]] = []
-    for fig in figures:
-        fid_num = int(fig["fig_id"])
-        src_p = Path(fig["local_path"])
-        if not src_p.is_absolute():
-            src_p = (Path.cwd() / src_p).resolve()
-        dst_name = f"paper_{acc_short}_{doi_slug}_{date_compact}_fig{fid_num}.png"
-        dst_p = stage_dir / dst_name
-        shutil.copy2(src_p, dst_p)
-        staged_figs.append((fid_num, dst_p))
-
-    all_to_upload: List[Path] = list(cover_files.values()) + [p for _, p in staged_figs]
-    print(f"\n[AssetUploader] Uploading {len(all_to_upload)} standardized assets for {account_name} (mode={'api' if use_api_draft else 'edge_cdp'})...")
+) -> Dict[str, Dict[str, Any]]:
+    """Upload a list of local image files to WeChat media library (API or authenticated Edge CDP)."""
     uploaded_by_name: Dict[str, Dict[str, Any]] = {}
+    if not files_to_upload:
+        return uploaded_by_name
+
+    print(f"\n[AssetUploader] Uploading {len(files_to_upload)} standardized assets for {account_name} (mode={'api' if use_api_draft else 'edge_cdp'})...")
 
     if use_api_draft:
         from scripts.wechat_api import load_account, WeChatClient, WeChatError
@@ -305,7 +277,7 @@ def stage_and_upload_account_assets(
                 "Enable it explicitly in config/accounts.json for the target account before API draft submission."
             )
         client = WeChatClient(account["app_id"], account["app_secret"], account["key"])
-        for fp in all_to_upload:
+        for fp in files_to_upload:
             abs_p = fp.resolve()
             if not abs_p.is_file():
                 raise RuntimeError(f"Asset file missing before upload: {abs_p}")
@@ -315,7 +287,6 @@ def stage_and_upload_account_assets(
             url = result.get("url") or result.get("cdn_url") or ""
             if not media_id:
                 raise RuntimeError(f"material/add_material returned no media_id for {abs_p.name}: {result}")
-            # Keep keys compatible with existing pipeline expectations.
             uploaded_by_name[abs_p.name] = {
                 "file_id": str(media_id),
                 "media_id": str(media_id),
@@ -384,7 +355,7 @@ def stage_and_upload_account_assets(
                     if str(it.get("file_id") or "").strip()
                 }
 
-                for fp in all_to_upload:
+                for fp in files_to_upload:
                     abs_p = fp.resolve()
                     matched = [it for it in items if it.get("name") == abs_p.name and it.get("cdn_url")]
                     if matched:
@@ -433,12 +404,73 @@ def stage_and_upload_account_assets(
             finally:
                 ctx.close()
 
+    return uploaded_by_name
+
+
+def upload_cover_assets(
+    account_name: str,
+    cover_files: Dict[str, Path],
+    fig_cdn_map: Dict[int, str],
+    use_api_draft: bool = False,
+) -> Dict[str, Dict[str, Any]]:
+    """Upload finalized post-Stage-6 cover images and validate isolation against paper figures."""
+    uploaded_by_name = _upload_media_files_to_wechat(
+        account_name=account_name,
+        files_to_upload=list(cover_files.values()),
+        use_api_draft=use_api_draft,
+    )
+    covers_resolved: Dict[str, Dict[str, Any]] = {}
+    for key, c_path in cover_files.items():
+        covers_resolved[key] = uploaded_by_name[c_path.resolve().name]
+    validate_uploaded_assets_isolation(fig_cdn_map, covers_resolved)
+    return covers_resolved
+
+
+def stage_and_upload_account_assets(
+    account_name: str,
+    doi_slug: str,
+    date_compact: str,
+    bundle_path: Path,
+    cover_files: Dict[str, Path],
+    use_api_draft: bool = False,
+) -> Dict[str, Any]:
+    """Stages all 1..N figures with immutable naming and uploads covers (if any) + figures to WeChat."""
+    bundle = json.loads(bundle_path.read_text(encoding="utf-8"))
+    figures = sorted(bundle.get("figures", []), key=lambda f: int(f["fig_id"]))
+    acc_short = account_short_key(account_name)
+
+    stage_dir = bundle_path.parent / "standard_figures"
+    stage_dir.mkdir(parents=True, exist_ok=True)
+    for old_f in stage_dir.glob("*.png"):
+        try:
+            old_f.unlink()
+        except OSError:
+            pass
+
+    staged_figs: List[Tuple[int, Path]] = []
+    for fig in figures:
+        fid_num = int(fig["fig_id"])
+        src_p = Path(fig["local_path"])
+        if not src_p.is_absolute():
+            src_p = (Path.cwd() / src_p).resolve()
+        dst_name = f"paper_{acc_short}_{doi_slug}_{date_compact}_fig{fid_num}.png"
+        dst_p = stage_dir / dst_name
+        shutil.copy2(src_p, dst_p)
+        staged_figs.append((fid_num, dst_p))
+
+    all_to_upload: List[Path] = list((cover_files or {}).values()) + [p for _, p in staged_figs]
+    uploaded_by_name = _upload_media_files_to_wechat(
+        account_name=account_name,
+        files_to_upload=all_to_upload,
+        use_api_draft=use_api_draft,
+    )
+
     fig_cdn_map: Dict[int, str] = {}
     for fid_num, dst_p in staged_figs:
         fig_cdn_map[fid_num] = uploaded_by_name[dst_p.name]["cdn_url"]
 
     covers_resolved: Dict[str, Dict[str, Any]] = {}
-    for key, c_path in cover_files.items():
+    for key, c_path in (cover_files or {}).items():
         covers_resolved[key] = uploaded_by_name[c_path.resolve().name]
 
     validate_uploaded_assets_isolation(fig_cdn_map, covers_resolved)

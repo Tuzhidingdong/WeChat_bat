@@ -525,6 +525,21 @@ class WebVpnDownloader:
         self.vpn_healthy = False
         print(f"      [WebVPN Auth Expired] {reason} -> Stopping WebVPN subscription attempts; OA channels remain active.")
 
+    def _verify_webvpn_session_alive(self) -> bool:
+        """Re-check UCAS WebVPN session via getCurrentUser before tripping auth-expired."""
+        if self.session is None:
+            return False
+        try:
+            auth_r = self.session.get(
+                "https://libywn.ucas.ac.cn/api/authentication/getCurrentUser",
+                timeout=12,
+            )
+            if auth_r.status_code == 200 and auth_r.json().get("success"):
+                return True
+        except Exception:
+            pass
+        return False
+
     def _is_webvpn_login_response(self, resp: requests.Response) -> bool:
         final_url = (getattr(resp, "url", "") or "").lower()
         if any(marker in final_url for marker in ("/login", "sep.ucas.ac.cn", "authserver", "wengine-auth")):
@@ -617,13 +632,20 @@ class WebVpnDownloader:
             try:
                 r = self.session.get(landing_url, timeout=25, allow_redirects=True)
                 if r.status_code == 401:
-                    self._trip_auth_expired("HTTP 401 Unauthorized on RSC landing")
-                    return None
-                if self._is_webvpn_login_response(r):
-                    self._trip_auth_expired("Redirected to WebVPN login page on RSC landing")
-                    return None
-                resp_url = str(getattr(r, "url", "") or "")
-                resp_html = str(getattr(r, "text", "") or "")
+                    if self._verify_webvpn_session_alive():
+                        print("      [Tier 2 WebVPN] HTTP 401 on RSC landing but getCurrentUser is active; trying direct PDF URLs.")
+                    else:
+                        self._trip_auth_expired("HTTP 401 Unauthorized on RSC landing and getCurrentUser check failed")
+                        return None
+                elif self._is_webvpn_login_response(r):
+                    if self._verify_webvpn_session_alive():
+                        print("      [Tier 2 WebVPN] Transient login/auth redirect on RSC landing (WebVPN session active); trying direct PDF URLs.")
+                    else:
+                        self._trip_auth_expired("Redirected to WebVPN login page on RSC landing and getCurrentUser check failed")
+                        return None
+                else:
+                    resp_url = str(getattr(r, "url", "") or "")
+                    resp_html = str(getattr(r, "text", "") or "")
             except Exception:
                 pass
             candidate_urls.extend(
@@ -644,23 +666,22 @@ class WebVpnDownloader:
                     self.consecutive_failures = 0
                     return r.content
                 if r.status_code == 401:
-                    self._trip_auth_expired("HTTP 401 Unauthorized")
+                    if self._verify_webvpn_session_alive():
+                        print("      [Tier 2 WebVPN] HTTP 401 from publisher (WebVPN session still active); trying next candidate.")
+                        continue
+                    self._trip_auth_expired("HTTP 401 Unauthorized and getCurrentUser check failed")
                     return None
                 if r.status_code == 403:
-                    try:
-                        auth_r = self.session.get(
-                            "https://libywn.ucas.ac.cn/api/authentication/getCurrentUser",
-                            timeout=12,
-                        )
-                        if auth_r.status_code == 200 and auth_r.json().get("success"):
-                            print("      [Tier 2 WebVPN] HTTP 403 from publisher (WebVPN session still active); skipping publisher.")
-                            continue
-                    except Exception:
-                        pass
+                    if self._verify_webvpn_session_alive():
+                        print("      [Tier 2 WebVPN] HTTP 403 from publisher (WebVPN session still active); skipping publisher.")
+                        continue
                     self._trip_auth_expired("HTTP 403 and getCurrentUser check failed")
                     return None
                 if self._is_webvpn_login_response(r):
-                    self._trip_auth_expired("Redirected to WebVPN login page")
+                    if self._verify_webvpn_session_alive():
+                        print("      [Tier 2 WebVPN] Transient login/auth redirect on PDF candidate (WebVPN session still active); trying next candidate.")
+                        continue
+                    self._trip_auth_expired("Redirected to WebVPN login page and getCurrentUser check failed")
                     return None
                 if r.status_code == 200:
                     print(f"      [Tier 2 WebVPN] Non-PDF 200 response ({len(r.content)} bytes); skipping.")

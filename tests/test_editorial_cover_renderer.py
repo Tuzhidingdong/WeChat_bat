@@ -1,116 +1,165 @@
 from __future__ import annotations
 
 from pathlib import Path
-from PIL import Image
+from PIL import Image, ImageDraw
 import pytest
 
 from scripts import editorial_cover_renderer as ecr
 from scripts import literature_typesetter as lt
 
 
-def test_procedural_svg_deterministic_and_unique():
-    v1 = ecr.generate_voronoi_svg("doi:10.1038/a", 335, 383)
-    v2 = ecr.generate_voronoi_svg("doi:10.1038/a", 335, 383)
-    v3 = ecr.generate_voronoi_svg("doi:10.1038/b", 335, 383)
-    assert v1 == v2
-    assert v1 != v3
-    assert "<polygon" in v1
+def _make_sample_figure_png(path: Path) -> Path:
+    im = Image.new("RGB", (640, 480), "#FFFFFF")
+    draw = ImageDraw.Draw(im)
+    draw.rectangle([(30, 30), (610, 450)], outline="#1E293B", width=3)
+    draw.line([(70, 400), (570, 400)], fill="#0F172A", width=3)
+    draw.line([(70, 400), (70, 70)], fill="#0F172A", width=3)
+    pts = [(90, 360), (190, 260), (290, 290), (410, 140), (540, 110)]
+    draw.line(pts, fill="#DC2626", width=5)
+    for x, y in pts:
+        draw.ellipse([(x - 7, y - 7), (x + 7, y + 7)], fill="#2563EB")
+    im.save(path, "PNG")
+    return path
 
-    e1 = ecr.generate_energy_contour_svg("doi:10.1038/c", 335, 383)
-    e2 = ecr.generate_energy_contour_svg("doi:10.1038/c", 335, 383)
-    e3 = ecr.generate_energy_contour_svg("doi:10.1038/d", 335, 383)
-    assert e1 == e2
-    assert e1 != e3
-    assert "<polyline" in e1
+
+def test_split_article_title_for_cover():
+    badge, main, sub = ecr.split_article_title_for_cover(
+        "康奈尔大学团队最新发表于Nano Letters：氮化钛/蓝宝石界面的三维位错网络重构与原子尺度相互作用机制",
+        is_head=True,
+    )
+    assert badge == ""
+    assert "氮化钛/蓝宝石界面的三维位错网络重构" in main
+    assert "康奈尔大学团队最新发表于Nano Letters" in sub
+
+    badge2, main2, sub2 = ecr.split_article_title_for_cover(
+        "【前沿视野】球差电镜低剂量iDPC成像：分子筛孔道位点识别的参数联调与假阳性排除",
+        is_head=False,
+    )
+    assert badge2 == "前沿视野"
+    assert main2 == "球差电镜低剂量iDPC成像"
+    assert "分子筛孔道位点识别" in sub2
+
+    badge3, main3, sub3 = ecr.split_article_title_for_cover(
+        "被质疑“束流伪影”的夜晚：液体池电镜回信如何把怀疑变成证据",
+        is_head=False,
+    )
+    assert badge3 == ""
+    assert main3 == "被质疑“束流伪影”的夜晚"
+    assert "液体池电镜回信" in sub3
 
 
 def test_html_builders_are_offline_and_escaped(tmp_path: Path):
+    fig_path = _make_sample_figure_png(tmp_path / "fig1.png")
+
     head_html = ecr.build_head_cover_html(
         account_name="guoke_lowcarbon",
-        journal_tag="Nature Comm. <2024> & Review",
+        journal_tag="Nature Comm. <2026> & Review",
         headline_line1="高电流密度 <Ni-Ru> 协同催化",
         headline_line2="实现 1000 mA/cm² & 稳定运行",
         meta_line="清华 & 中科大团队",
-        out_path=tmp_path / "cover_head_guoke_test_20261212_v2.png",
+        out_path=tmp_path / "cover_head_guoke_test_20261214_v3_abc123.png",
+        hero_figure_path=fig_path,
     )
-    head_without_xmlns = head_html.replace('xmlns="http://www.w3.org/2000/svg"', "")
-    assert "http://" not in head_without_xmlns
-    assert "https://" not in head_without_xmlns
+    assert "http://" not in head_html
+    assert "https://" not in head_html
+    assert "data:image/png;base64," in head_html
     assert "&lt;Ni-Ru&gt;" in head_html
     assert "&amp;" in head_html
     assert "国科低碳视界" in head_html
-    assert "2026.12" in head_html
+    assert "ORIGINAL FIGURE" in head_html
+
+    head_fallback_html = ecr.build_head_cover_html(
+        account_name="research_subscription",
+        journal_tag="Nano Letters (2026)",
+        headline_line1="氮化钛/蓝宝石界面三维位错网络重构",
+        headline_line2="康奈尔大学团队最新成果",
+        meta_line="Cornell University",
+        out_path=tmp_path / "cover_head_chenghue_test_20261214_v3_abc123.png",
+        hero_figure_path=None,
+    )
+    assert "http://" not in head_fallback_html
+    assert "https://" not in head_fallback_html
+    assert "<svg" in head_fallback_html
+    assert "成核生长" in head_fallback_html
 
     sub_html = ecr.build_sub_cover_html(
         account_name="research_subscription",
-        category_label="多尺度模拟",
+        category_label="前沿视野",
         heading_text="相场法 <枝晶> 演进",
         sub_text="固液界面 & 扩散场耦合",
-        source_tag="TOPIC: MULTISCALE_SIMULATION",
-        out_path=tmp_path / "cover_sub_chenghue_s3_multiscale_20261212.png",
+        source_tag="MULTISCALE_SIMULATION",
+        out_path=tmp_path / "cover_sub_chenghue_s3_multiscale_20261214_v3_abc123.png",
     )
-    sub_without_xmlns = sub_html.replace('xmlns="http://www.w3.org/2000/svg"', "")
-    assert "http://" not in sub_without_xmlns
-    assert "https://" not in sub_without_xmlns
+    assert "http://" not in sub_html
+    assert "https://" not in sub_html
     assert ">03<" in sub_html
     assert "成核生长" in sub_html
+    assert "&lt;枝晶&gt;" in sub_html
 
 
-def test_make_covers_render_exact_dimensions(tmp_path: Path):
+def test_make_covers_render_exact_dimensions_with_real_figure(tmp_path: Path):
     if ecr.sync_playwright is None:
         pytest.skip("Playwright not installed in test environment")
 
+    fig_path = _make_sample_figure_png(tmp_path / "paper_fig1.png")
+
     try:
         g_head = ecr.render_editorial_head_cover(
-            out_path=tmp_path / "cover_head_guoke_demo_20261212_v2.png",
+            out_path=tmp_path / "cover_head_guoke_demo_20261214_v3_111111.png",
             account_name="guoke_lowcarbon",
-            journal_tag="Nature Communications (2024) | 10.1038/s41467-024-46553-9",
-            headline_line1="工业级高电流密度析氢催化剂协同突破",
-            headline_line2="缺陷碳桥联 Ni 单原子与 Ru 纳米颗粒实现 1000 mA/cm²",
-            meta_line="清华大学 & 中科大团队",
+            journal_tag="Nature Communications (2026) · 10.1038/s41467-026-00001-1",
+            headline_line1="非均相氧中间体耦合机制实现长期海水电解",
+            headline_line2="韩晓鹏团队最新自然·通讯",
+            meta_line="天津大学韩晓鹏团队",
+            hero_figure_path=fig_path,
         )
     except Exception as exc:
         pytest.skip(f"Headless browser executable unavailable in CI: {exc}")
 
     c_head = ecr.render_editorial_head_cover(
-        out_path=tmp_path / "cover_head_chenghue_demo_20261212_v2.png",
+        out_path=tmp_path / "cover_head_chenghue_demo_20261214_v3_222222.png",
         account_name="research_subscription",
-        journal_tag="Nature Communications (2024) | 10.1038/s41467-024-47101-1",
-        headline_line1="纯液态金属晶体生长动力学新统一模型",
-        headline_line2="固-液界面两步耦合机制终结深过冷生长速率争议",
-        meta_line="英国布鲁奈尔大学 Hua Men 团队",
+        journal_tag="Nano Letters (2026) · 10.1021/acs.nanolett.6b00001",
+        headline_line1="氮化钛/蓝宝石界面的三维位错网络重构与原子尺度相互作用",
+        headline_line2="康奈尔大学团队最新发表于Nano Letters",
+        meta_line="Cornell University 团队",
+        hero_figure_path=fig_path,
     )
     g_sub = ecr.render_editorial_sub_cover(
-        out_path=tmp_path / "cover_sub_guoke_s2_industrial_rd_20261212.png",
+        out_path=tmp_path / "cover_sub_guoke_s2_industrial_rd_20261214_v3_111111.png",
         account_name="guoke_lowcarbon",
-        category_label="科技要闻",
-        heading_text="微反应器连续流动转化",
-        sub_text="千吨级绿色甲醇电催化工业化路径",
-        source_tag="TOPIC: INDUSTRIAL_RD",
+        category_label="青年成长",
+        heading_text="从「跟跑」到「领跑」",
+        sub_text="青年学者的独立方向觉醒",
+        source_tag="ACADEMIC_GROWTH",
     )
     c_sub = ecr.render_editorial_sub_cover(
-        out_path=tmp_path / "cover_sub_chenghue_s4_multiscale_20261212.png",
+        out_path=tmp_path / "cover_sub_chenghue_s3_microscopy_20261214_v3_222222.png",
         account_name="research_subscription",
-        category_label="多尺度模拟",
-        heading_text="相场法模拟枝晶生长",
-        sub_text="耦合热力学自由能与扩散场演进",
-        source_tag="TOPIC: MULTISCALE_SIMULATION",
+        category_label="前沿视野",
+        heading_text="球差电镜低剂量iDPC成像",
+        sub_text="分子筛孔道位点识别的参数联调与假阳性排除",
+        source_tag="FRONTIER_VIEW",
     )
 
     for head_path in (g_head, c_head):
         assert head_path.is_file()
         with Image.open(head_path) as im:
             assert im.size == (900, 383)
-            # Warm archival paper background check
-            r, g, b = im.convert("RGB").getpixel((20, 300))
-            assert r > 220 and g > 220 and b > 210
+            rgb = im.convert("RGB")
+            # Left panel is dark editorial canvas
+            lr, lg, lb = rgb.getpixel((20, 300))
+            assert lr < 60 and lg < 75 and lb < 95
+            # Right panel has crisp white scientific figure plate
+            rr, rg, rb = rgb.getpixel((520, 35))
+            assert rr > 235 and rg > 235 and rb > 235
 
     for sub_path in (g_sub, c_sub):
         assert sub_path.is_file()
         with Image.open(sub_path) as im:
             assert im.size == (500, 500)
             r, g, b = im.convert("RGB").getpixel((20, 200))
-            assert r > 220 and g > 220 and b > 210
+            assert r < 65 and g < 80 and b < 100
 
 
 def test_make_covers_fallback_to_pillow_on_playwright_error(
@@ -125,10 +174,11 @@ def test_make_covers_fallback_to_pillow_on_playwright_error(
     head_out = lt.make_head_cover(
         out_path=tmp_path / "fallback_head.png",
         account_name="guoke_lowcarbon",
-        journal_tag="Nature Comm. 2024",
+        journal_tag="Nature Comm. 2026",
         headline_line1="测试回退主标题",
         headline_line2="测试回退副标题",
         meta_line="测试机构",
+        hero_figure_path=None,
     )
     sub_out = lt.make_sub_cover(
         out_path=tmp_path / "fallback_sub.png",
