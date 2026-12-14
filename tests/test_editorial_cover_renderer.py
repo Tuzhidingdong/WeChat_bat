@@ -97,27 +97,57 @@ def test_html_builders_are_offline_and_escaped(tmp_path: Path):
     assert "&lt;枝晶&gt;" in sub_html
 
 
+def test_static_brand_covers_exist_and_render_without_playwright(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    # Even if Playwright is unavailable, static zero-text brand covers must succeed immediately.
+    monkeypatch.setattr(ecr, "sync_playwright", None)
+
+    for acc in ("research_subscription", "guoke_lowcarbon"):
+        head_src = ecr.get_static_brand_cover_path(acc, is_head=True)
+        sub_src = ecr.get_static_brand_cover_path(acc, is_head=False)
+        assert head_src.is_file(), f"Missing static head cover: {head_src}"
+        assert sub_src.is_file(), f"Missing static sub cover: {sub_src}"
+
+        head_out = ecr.render_editorial_head_cover(
+            out_path=tmp_path / f"brand_cover_{acc}_head_v4.png",
+            account_name=acc,
+            journal_tag="Nature Communications (2026)",
+            headline_line1="ignored for static zero-text cover",
+            headline_line2="",
+            meta_line="",
+        )
+        sub_out = ecr.render_editorial_sub_cover(
+            out_path=tmp_path / f"brand_cover_{acc}_sub_v4.png",
+            account_name=acc,
+            category_label="前沿视野",
+            heading_text="ignored",
+            sub_text="ignored",
+            source_tag="FRONTIER",
+        )
+        with Image.open(head_out) as im:
+            assert im.size == (900, 383)
+        with Image.open(sub_out) as im:
+            assert im.size == (500, 500)
+
+
 def test_make_covers_render_exact_dimensions_with_real_figure(tmp_path: Path):
     if ecr.sync_playwright is None:
         pytest.skip("Playwright not installed in test environment")
 
     fig_path = _make_sample_figure_png(tmp_path / "paper_fig1.png")
 
-    try:
-        g_head = ecr.render_editorial_head_cover(
-            out_path=tmp_path / "cover_head_guoke_demo_20261214_v3_111111.png",
-            account_name="guoke_lowcarbon",
-            journal_tag="Nature Communications (2026) · 10.1038/s41467-026-00001-1",
-            headline_line1="非均相氧中间体耦合机制实现长期海水电解",
-            headline_line2="韩晓鹏团队最新自然·通讯",
-            meta_line="天津大学韩晓鹏团队",
-            hero_figure_path=fig_path,
-        )
-    except Exception as exc:
-        pytest.skip(f"Headless browser executable unavailable in CI: {exc}")
-
+    g_head = ecr.render_editorial_head_cover(
+        out_path=tmp_path / "cover_head_guoke_demo_20261214_v4.png",
+        account_name="guoke_lowcarbon",
+        journal_tag="Nature Communications (2026) · 10.1038/s41467-026-00001-1",
+        headline_line1="非均相氧中间体耦合机制实现长期海水电解",
+        headline_line2="韩晓鹏团队最新自然·通讯",
+        meta_line="天津大学韩晓鹏团队",
+        hero_figure_path=fig_path,
+    )
     c_head = ecr.render_editorial_head_cover(
-        out_path=tmp_path / "cover_head_chenghue_demo_20261214_v3_222222.png",
+        out_path=tmp_path / "cover_head_chenghue_demo_20261214_v4.png",
         account_name="research_subscription",
         journal_tag="Nano Letters (2026) · 10.1021/acs.nanolett.6b00001",
         headline_line1="氮化钛/蓝宝石界面的三维位错网络重构与原子尺度相互作用",
@@ -126,7 +156,7 @@ def test_make_covers_render_exact_dimensions_with_real_figure(tmp_path: Path):
         hero_figure_path=fig_path,
     )
     g_sub = ecr.render_editorial_sub_cover(
-        out_path=tmp_path / "cover_sub_guoke_s2_industrial_rd_20261214_v3_111111.png",
+        out_path=tmp_path / "cover_sub_guoke_s2_industrial_rd_20261214_v4.png",
         account_name="guoke_lowcarbon",
         category_label="青年成长",
         heading_text="从「跟跑」到「领跑」",
@@ -134,7 +164,7 @@ def test_make_covers_render_exact_dimensions_with_real_figure(tmp_path: Path):
         source_tag="ACADEMIC_GROWTH",
     )
     c_sub = ecr.render_editorial_sub_cover(
-        out_path=tmp_path / "cover_sub_chenghue_s3_microscopy_20261214_v3_222222.png",
+        out_path=tmp_path / "cover_sub_chenghue_s3_microscopy_20261214_v4.png",
         account_name="research_subscription",
         category_label="前沿视野",
         heading_text="球差电镜低剂量iDPC成像",
@@ -146,20 +176,11 @@ def test_make_covers_render_exact_dimensions_with_real_figure(tmp_path: Path):
         assert head_path.is_file()
         with Image.open(head_path) as im:
             assert im.size == (900, 383)
-            rgb = im.convert("RGB")
-            # Left panel is dark editorial canvas
-            lr, lg, lb = rgb.getpixel((20, 300))
-            assert lr < 60 and lg < 75 and lb < 95
-            # Right panel has crisp white scientific figure plate
-            rr, rg, rb = rgb.getpixel((520, 35))
-            assert rr > 235 and rg > 235 and rb > 235
 
     for sub_path in (g_sub, c_sub):
         assert sub_path.is_file()
         with Image.open(sub_path) as im:
             assert im.size == (500, 500)
-            r, g, b = im.convert("RGB").getpixel((20, 200))
-            assert r < 65 and g < 80 and b < 100
 
 
 def test_make_covers_fallback_to_pillow_on_playwright_error(

@@ -20,6 +20,7 @@ import html
 import math
 import random
 import re
+import shutil
 from datetime import datetime
 from pathlib import Path
 from typing import List, Optional, Tuple
@@ -29,7 +30,16 @@ try:
 except ImportError:
     sync_playwright = None
 
-EDITORIAL_COVER_STYLE_VERSION = "editorial-figure-magazine-v2"
+EDITORIAL_COVER_STYLE_VERSION = "brand-artwork-notext-v4"
+BRAND_COVERS_DIR = Path(__file__).resolve().parents[1] / "assets" / "brand_covers"
+
+
+def get_static_brand_cover_path(account_name: str, *, is_head: bool) -> Path:
+    """Return the pre-rendered zero-text brand cover asset for the given account and slot type."""
+    is_guoke = "guoke" in str(account_name or "").lower()
+    prefix = "guoke" if is_guoke else "chenghue"
+    suffix = "head_900x383.png" if is_head else "sub_500x500.png"
+    return BRAND_COVERS_DIR / f"{prefix}_{suffix}"
 
 COMMON_CSS = """
   * { box-sizing: border-box; margin: 0; padding: 0; }
@@ -694,17 +704,24 @@ def render_editorial_head_cover(
     meta_line: str,
     hero_figure_path: Optional[Path | str] = None,
 ) -> Path:
-    """Render a 900x383 Scheme-A editorial head cover PNG."""
+    """Copy the zero-text static brand head cover (900x383) if available; fallback to HTML render."""
+    dst = Path(out_path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    static_src = get_static_brand_cover_path(account_name, is_head=True)
+    if static_src.is_file():
+        if static_src.resolve() != dst.resolve():
+            shutil.copy2(static_src, dst)
+        return dst
     html_doc = build_head_cover_html(
         account_name=account_name,
         journal_tag=journal_tag,
         headline_line1=headline_line1,
         headline_line2=headline_line2,
         meta_line=meta_line,
-        out_path=Path(out_path),
+        out_path=dst,
         hero_figure_path=hero_figure_path,
     )
-    return _render_html_to_png(html_doc, Path(out_path), 900, 383)
+    return _render_html_to_png(html_doc, dst, 900, 383)
 
 
 def render_editorial_sub_cover(
@@ -715,13 +732,20 @@ def render_editorial_sub_cover(
     sub_text: str,
     source_tag: str,
 ) -> Path:
-    """Render a 500x500 Scheme-A editorial square sub cover PNG."""
+    """Copy the zero-text static brand sub cover (500x500) if available; fallback to HTML render."""
+    dst = Path(out_path)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    static_src = get_static_brand_cover_path(account_name, is_head=False)
+    if static_src.is_file():
+        if static_src.resolve() != dst.resolve():
+            shutil.copy2(static_src, dst)
+        return dst
     html_doc = build_sub_cover_html(
         account_name=account_name,
         category_label=category_label,
         heading_text=heading_text,
         sub_text=sub_text,
         source_tag=source_tag,
-        out_path=Path(out_path),
+        out_path=dst,
     )
-    return _render_html_to_png(html_doc, Path(out_path), 500, 500)
+    return _render_html_to_png(html_doc, dst, 500, 500)

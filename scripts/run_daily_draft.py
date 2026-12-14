@@ -685,22 +685,16 @@ def _run_daily_pipeline_impl(
     ).hexdigest()[:6]
 
     cover_files = {
-        "slot1": covers_dir / f"cover_head_{acc_short}_{doi_slug}_{date_compact}_v3_{title_hash6}.png"
+        "slot1": covers_dir / f"brand_cover_{acc_short}_head_v4.png",
+        "slot2": covers_dir / f"brand_cover_{acc_short}_sub_v4.png",
+        "slot3": covers_dir / f"brand_cover_{acc_short}_sub_v4.png",
+        "slot4": covers_dir / f"brand_cover_{acc_short}_sub_v4.png",
     }
-    for slot in range(2, 5):
-        plan_item = bundle_plan[slot - 1]
-        pillar = plan_item.get("collection_pillar_id") or "scientific_agents"
-        cover_files[f"slot{slot}"] = (
-            covers_dir / f"cover_sub_{acc_short}_s{slot}_{pillar}_{doi_slug}_{date_compact}_v3_{title_hash6}.png"
-        )
 
     cover_signature = run_store.signature({
-        "contract": "cover-post-stage6-v1",
+        "contract": "cover-brand-notext-v4",
         "account": account_name,
         "cover_style": EDITORIAL_COVER_STYLE_VERSION,
-        "doi": doi,
-        "hero_figure_sha256": hero_figure_sha,
-        "titles": final_titles,
         "use_api_draft": bool(use_api_draft),
         "cover_names": {k: p.name for k, p in cover_files.items()},
     })

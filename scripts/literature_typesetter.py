@@ -263,6 +263,7 @@ def _upload_media_files_to_wechat(
 ) -> Dict[str, Dict[str, Any]]:
     """Upload a list of local image files to WeChat media library (API or authenticated Edge CDP)."""
     uploaded_by_name: Dict[str, Dict[str, Any]] = {}
+    files_to_upload = list(dict.fromkeys(Path(fp).resolve() for fp in (files_to_upload or [])))
     if not files_to_upload:
         return uploaded_by_name
 
