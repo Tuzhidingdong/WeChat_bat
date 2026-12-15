@@ -2292,22 +2292,20 @@ class OpenCodeCLIClient:
                 output_conflicts = _job_output_paths_conflict(
                     record, expected_artifact=expected_artifact, expected_result=expected_result
                 )
-                # If a dead job from a DIFFERENT request/model exited cleanly with
-                # zero recoverable text and no existing output file on disk
-                # (typical free-model EMPTY_OUTPUT exit-0), do not brick the slot.
+                # If a dead historical job from a DIFFERENT request/round has no
+                # unconsumed output file on disk (e.g., empty exit-0 attempt or a
+                # previous round's review_report.md already archived/consumed),
+                # dispatching a new different-input request cannot overwrite evidence.
                 has_on_disk_result = bool(
                     record.get("result_path") and Path(str(record["result_path"])).exists()
                 )
-                is_empty_dead_attempt = (
+                non_blocking_dead_historical = (
                     not same_input
-                    and not (observation.get("final_text") or "").strip()
                     and not observation.get("artifact_ready")
                     and not observation.get("result_path_ready")
                     and not has_on_disk_result
-                    and str(observation.get("reason") or "")
-                    in {"clean_cli_exit_without_recoverable_final_result", "output_evidence_not_job_bound"}
                 )
-                if (same_input or output_conflicts) and not is_empty_dead_attempt:
+                if (same_input or output_conflicts) and not non_blocking_dead_historical:
                     raise OpenCodeCLIError(
                         f"Dead CLI Job {job_id} has unverified output evidence ({observation.get('reason')}) "
                         f"on worker slot {worker_slot!r}; its identity or output path conflicts with this request. "

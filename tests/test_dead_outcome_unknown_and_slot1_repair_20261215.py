@@ -180,3 +180,57 @@ def test_empty_dead_outcome_unknown_job_does_not_block_different_model_dispatch(
             result_path=str(shared_result),
             requested_session_id=None,
         )
+
+
+def test_completed_dead_reviewer_job_with_archived_result_does_not_block_round2(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    """Reproduces 2026-12-15 guoke_lowcarbon cli-8a7a7fd:
+    Round 1 Reviewer completed, review_report.md was archived to round1.fail.md,
+    and session export mismatch flagged DEAD_OUTPUT_AMBIGUOUS. Round 2 must NOT be blocked."""
+    now = datetime.now(timezone.utc)
+    iso = (now - timedelta(minutes=15)).isoformat().replace("+00:00", "Z")
+    slot = "lead_reviewer_4d093268"
+    shared_result = tmp_path / "work" / "review_report.md"  # does NOT exist on disk (already archived)
+
+    job_dir = _write_dead_outcome_unknown_job(
+        tmp_path,
+        "cli-8a7a7fdda433482e8c0c015ab3317fdb",
+        worker_slot=slot,
+        created_at_iso=iso,
+        model_id="opencode/nemotron-3.5-lightning-free",
+        input_signature="sig-round1",
+        result_path=shared_result,
+    )
+    rec_path = job_dir / "job.json"
+    rec = json.loads(rec_path.read_text(encoding="utf-8"))
+    rec["state"] = "completed"
+    rec["finished_at"] = iso
+    rec_path.write_text(json.dumps(rec, indent=2), encoding="utf-8")
+
+    monkeypatch.setattr(ocr, "_pid_running", lambda pid: False)
+    monkeypatch.setattr(
+        ocr,
+        "recover_cli_job_session_export",
+        lambda root, obs: {
+            **obs,
+            "state": "DEAD_OUTPUT_AMBIGUOUS",
+            "reason": "session_export_not_identical_to_complete_job_event_text",
+            "final_text": "some round1 text",
+        },
+    )
+
+    runner = ocr.OpenCodeCLIClient()
+    res = runner._find_active_worker(
+        tmp_path,
+        role="reviewer",
+        worker_slot=slot,
+        model_id="opencode/nemotron-3.5-lightning-free",
+        input_signature="sig-round2",
+        task_sha256="task-round2",
+        agent_policy_sha256="policy-v1",
+        artifact_path=None,
+        result_path=str(shared_result),
+        requested_session_id=None,
+    )
+    assert res is None

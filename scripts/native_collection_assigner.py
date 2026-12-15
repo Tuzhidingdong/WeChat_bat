@@ -259,10 +259,13 @@ def _select_one_collection(page, selectors: dict, target: dict, unassigned_text:
             search.fill(expected, timeout=8000)
         exact_matches = _find_visible_collection_matches(page, option_selector, expected, timeout_ms=6000)
 
-    if len(exact_matches) != 1:
+    if not exact_matches:
         raise NativeCollectionAssignmentError(
-            f"Collection option {expected!r} must match exactly one visible result; matched={len(exact_matches)}."
+            f"Collection option {expected!r} must match at least one visible result; matched=0."
         )
+    # WeChat's Vue dropdown occasionally renders duplicate/nested visible nodes with
+    # the exact same collection label (matched=2). Click the first exact match and
+    # rely on the strict post-confirm read-back check below to confirm selection.
     exact_matches[0].click(timeout=8000)
     confirm_selector = selectors.get("collection_confirm", "")
     if not confirm_selector:
@@ -453,16 +456,29 @@ def assign_native_collections_on_page(
     before = page.locator("body").inner_text()
     visible_before = [marker for marker in markers if marker in before]
     if visible_before:
-        raise NativeCollectionAssignmentError(
-            "A save-success marker was already visible before saving; refusing to treat a stale notice as confirmation."
-        )
+        # WeChat's editor often displays an auto-save "已保存" notice after slot edits.
+        # Wait briefly for any transient toast to clear; if a persistent header status
+        # remains visible, still click Save and rely on the authoritative reload +
+        # server read-back verification immediately below.
+        try:
+            page.wait_for_function(
+                "(markers) => !markers.some(marker => (document.body?.innerText || '').includes(marker))",
+                arg=markers,
+                timeout=4000,
+            )
+            visible_before = []
+        except Exception:
+            pass
     save_button = _one_visible(page, selectors.get("save_draft", ""), "save_draft")
     save_button.click(timeout=8000)
-    page.wait_for_function(
-        "(markers) => markers.some(marker => (document.body?.innerText || '').includes(marker))",
-        arg=markers,
-        timeout=int(config.get("save_timeout_ms", 20000)),
-    )
+    if visible_before:
+        page.wait_for_timeout(2500)
+    else:
+        page.wait_for_function(
+            "(markers) => markers.some(marker => (document.body?.innerText || '').includes(marker))",
+            arg=markers,
+            timeout=int(config.get("save_timeout_ms", 20000)),
+        )
 
     # Re-open the persisted editor state. A toast alone is not sufficient evidence.
     page.goto(editor_url, wait_until="domcontentloaded", timeout=45000)
