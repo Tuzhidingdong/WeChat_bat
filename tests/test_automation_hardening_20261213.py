@@ -25,6 +25,12 @@ def _write_cli_job(root: Path, job_id: str, *, state: str = "interrupted", mtime
     events_path = job_dir / "events.jsonl"
     events_path.write_text("", encoding="utf-8")
     (job_dir / "stderr.log").write_text("", encoding="utf-8")
+    from datetime import datetime, timezone
+    created_iso = (
+        datetime.fromtimestamp(mtime, tz=timezone.utc).isoformat()
+        if mtime is not None
+        else "2026-12-10T00:00:00+00:00"
+    )
     record = {
         "schema_version": 1,
         "engine": "opencode_cli",
@@ -41,8 +47,8 @@ def _write_cli_job(root: Path, job_id: str, *, state: str = "interrupted", mtime
         "events_path": str(events_path.resolve()),
         "stderr_path": str((job_dir / "stderr.log").resolve()),
         "state": state,
-        "created_at": "2026-12-10T00:00:00+00:00",
-        "started_at": "2026-12-10T00:00:01+00:00",
+        "created_at": created_iso,
+        "started_at": created_iso,
         "finished_at": "2026-12-10T00:01:00+00:00",
         "pid": 999991,
         "supervisor_pid": 999991,

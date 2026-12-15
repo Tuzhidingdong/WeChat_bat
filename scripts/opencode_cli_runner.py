@@ -2203,7 +2203,7 @@ class OpenCodeCLIClient:
                 observation.get("state") == "DEAD_OUTPUT_AMBIGUOUS"
                 and isinstance(observation.get("record"), dict)
                 and isinstance(observation.get("sidecar"), dict)
-                and str(observation["record"].get("state") or "") in {"starting", "running"}
+                and str(observation["record"].get("state") or "") in {"starting", "running", "outcome_unknown"}
                 and str(observation["sidecar"].get("remote_state") or "") in {"completed", "failed", "cancelled"}
                 and isinstance(observation["sidecar"].get("child_exit_code"), int)
                 and not isinstance(observation["sidecar"].get("child_exit_code"), bool)
@@ -2289,9 +2289,25 @@ class OpenCodeCLIClient:
                         "No new Worker was dispatched."
                     )
             elif state == "DEAD_OUTPUT_AMBIGUOUS":
-                if same_input or _job_output_paths_conflict(
+                output_conflicts = _job_output_paths_conflict(
                     record, expected_artifact=expected_artifact, expected_result=expected_result
-                ):
+                )
+                # If a dead job from a DIFFERENT request/model exited cleanly with
+                # zero recoverable text and no existing output file on disk
+                # (typical free-model EMPTY_OUTPUT exit-0), do not brick the slot.
+                has_on_disk_result = bool(
+                    record.get("result_path") and Path(str(record["result_path"])).exists()
+                )
+                is_empty_dead_attempt = (
+                    not same_input
+                    and not (observation.get("final_text") or "").strip()
+                    and not observation.get("artifact_ready")
+                    and not observation.get("result_path_ready")
+                    and not has_on_disk_result
+                    and str(observation.get("reason") or "")
+                    in {"clean_cli_exit_without_recoverable_final_result", "output_evidence_not_job_bound"}
+                )
+                if (same_input or output_conflicts) and not is_empty_dead_attempt:
                     raise OpenCodeCLIError(
                         f"Dead CLI Job {job_id} has unverified output evidence ({observation.get('reason')}) "
                         f"on worker slot {worker_slot!r}; its identity or output path conflicts with this request. "
@@ -3182,20 +3198,45 @@ def archive_stale_dead_cli_jobs(
         if not _JOB_ID_RE.fullmatch(job_id):
             continue
 
-        # Check newest modification timestamp across the directory and its files.
-        newest_mtime = 0.0
-        try:
-            newest_mtime = max(newest_mtime, job_dir.stat().st_mtime)
-            for child in job_dir.iterdir():
-                try:
-                    newest_mtime = max(newest_mtime, child.stat().st_mtime)
-                except OSError:
-                    continue
-        except OSError:
-            summary["skipped_unknown"].append(job_id)
-            continue
+        # Determine authoritative age timestamp: prefer the job's own created_at /
+        # started_at from job.json so periodic status refreshes rewriting job.json
+        # mtime never keep a dead historical job immortal.
+        reference_ts: float | None = None
+        record_json_path = job_dir / "job.json"
+        if record_json_path.is_file():
+            try:
+                rec_data = json.loads(record_json_path.read_text(encoding="utf-8"))
+                if isinstance(rec_data, dict):
+                    for ts_key in ("created_at", "started_at"):
+                        raw_ts = str(rec_data.get(ts_key) or "").strip()
+                        if not raw_ts:
+                            continue
+                        try:
+                            dt = datetime.fromisoformat(raw_ts.replace("Z", "+00:00"))
+                            if dt.tzinfo is None:
+                                dt = dt.replace(tzinfo=timezone.utc)
+                            reference_ts = dt.timestamp()
+                            break
+                        except ValueError:
+                            continue
+            except (OSError, json.JSONDecodeError, ValueError):
+                reference_ts = None
 
-        if newest_mtime > cutoff_ts:
+        if reference_ts is None:
+            newest_mtime = 0.0
+            try:
+                newest_mtime = max(newest_mtime, job_dir.stat().st_mtime)
+                for child in job_dir.iterdir():
+                    try:
+                        newest_mtime = max(newest_mtime, child.stat().st_mtime)
+                    except OSError:
+                        continue
+            except OSError:
+                summary["skipped_unknown"].append(job_id)
+                continue
+            reference_ts = newest_mtime
+
+        if reference_ts > cutoff_ts:
             summary["skipped_recent"].append(job_id)
             continue
 

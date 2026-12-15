@@ -11960,7 +11960,91 @@ def orchestrate_editor_review(
         )
         return inputs, sig
 
-    _assemble_slot1_caption_contract()
+    def _ensure_slot1_caption_contract_with_auto_repair(max_repairs: int = 2) -> None:
+        """Validate Slot-1 figure caption contract; if Writer omitted a FIGURE_ID slot,
+        automatically archive the defective draft and re-dispatch Slot-1 Writer with exact feedback."""
+        for repair_attempt in range(max_repairs + 1):
+            try:
+                _assemble_slot1_caption_contract()
+                return
+            except ValueError as exc:
+                err_msg = str(exc)
+                is_missing_fig_slot = (
+                    "FIGURE_ID" in err_msg
+                    and (
+                        "caption slot" in err_msg
+                        or "figure reference" in err_msg
+                        or "FIGURE_CAPTION_SLOT" in err_msg
+                    )
+                )
+                if not is_missing_fig_slot or repair_attempt >= max_repairs or not bundle_plan:
+                    raise
+                slot1_file = target_dir / "slot1.md"
+                slot1_manifest_path = target_dir / "slot1.manifest.json"
+                existing_md = slot1_file.read_text(encoding="utf-8", errors="replace") if slot1_file.is_file() else ""
+                backup_path = target_dir / f"slot1.caption_contract_fail.attempt{repair_attempt + 1}.md"
+                if existing_md:
+                    _atomic_write_text(backup_path, existing_md)
+                print(
+                    f"  [Slot1 图注契约自愈] 第 {repair_attempt + 1}/{max_repairs} 次检测到漏图注槽位 ({err_msg})，"
+                    f"已备份残缺稿至 {backup_path.name}，自动带错重生成 Slot 1（复用翻译缓存）..."
+                )
+                item1 = bundle_plan[0]
+                base_slot_sig = _slot_cache_signature(
+                    item1,
+                    paper_bundle_path,
+                    full_translation_path,
+                    translated_captions_path,
+                    figures_cdn_map,
+                    [candidate["model_id"] for candidate in routes["writer"]],
+                )
+                repair_sig = _sha256_bytes(
+                    f"{base_slot_sig}:caption_contract_fix:{repair_attempt + 1}:{_sha256_bytes(err_msg.encode('utf-8'))}".encode("utf-8")
+                )
+                findings = (
+                    f"- [BLOCKER 图注槽位校验失败] {err_msg}\n"
+                    "- 必须为正文中引用到的每一张论文配图（以及全部标准图）补全对应的 `<!-- FIGURE_CAPTION_SLOT: N -->` 独立占位槽位，严禁遗漏任何已引用的 FIGURE_ID。"
+                )
+                writer_res = run_free_writer_worker(
+                    project_root,
+                    item1,
+                    slot1_file,
+                    model_candidates=routes["writer"],
+                    catalog_source=snapshot.source,
+                    allow_over_limit=allow_over_limit,
+                    paper_bundle_path=paper_bundle_path,
+                    figures_cdn_map=figures_cdn_map,
+                    full_translation_path=full_translation_path,
+                    translated_captions_path=translated_captions_path,
+                    timeout_seconds=writer_timeout,
+                    resume_signature=repair_sig,
+                    reviewer_feedback_context={
+                        "findings": findings,
+                        "existing_markdown": existing_md,
+                    },
+                )
+                if not writer_res.get("success") or not slot1_file.is_file():
+                    raise RuntimeError(
+                        f"[Slot1 图注契约自愈失败] 自动重生成 Slot 1 未成功 ({writer_res.get('error')}); 原始错误: {err_msg}"
+                    ) from exc
+                if slot1_manifest_path.is_file():
+                    try:
+                        sm = json.loads(slot1_manifest_path.read_text(encoding="utf-8"))
+                    except (OSError, ValueError, json.JSONDecodeError):
+                        sm = {}
+                else:
+                    sm = {}
+                sm.update({
+                    "slot": 1,
+                    "input_signature": repair_sig,
+                    "output_sha256": _sha256_bytes(slot1_file.read_bytes()),
+                    "model_id": writer_res.get("model"),
+                    "job_id": writer_res.get("job_id"),
+                    "caption_contract_repair_attempt": repair_attempt + 1,
+                })
+                _atomic_write_json(slot1_manifest_path, sm)
+
+    _ensure_slot1_caption_contract_with_auto_repair()
     review_inputs, review_signature = _compute_review_inputs_and_sig()
     review_reused = False
     review_manifest = {}
@@ -12007,7 +12091,7 @@ def orchestrate_editor_review(
         attempt_idx = 0
         while True:
             attempt_idx += 1
-            _assemble_slot1_caption_contract()
+            _ensure_slot1_caption_contract_with_auto_repair()
             review_inputs, review_signature = _compute_review_inputs_and_sig()
             print(f"\n[Orchestrator] Dispatching Reviewer for quality assurance (attempt {attempt_idx}, output_retries={reviewer_output_retries}, quality_repairs={writer_repair_retries})...")
             attempt_review_sig = _sha256_bytes(
