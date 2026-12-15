@@ -151,9 +151,107 @@ def extract_collection_pillar_id(md_text: str, planned: str | None = None) -> st
     return "scientific_agents"
 
 
+_LLM_PREAMBLE_LINE_RE = re.compile(
+    r"(?:依据任务要求|根据(?:以上|上述|您的)?任务要求|按照任务要求|我将撰写|为您撰写|下面(?:是|为)完整的\s*Markdown|以下(?:是|为)完整的\s*Markdown|完整的\s*Markdown\s*正文|正文如下\s*[：:]|文章将严格避免与已完成文章)",
+    re.I,
+)
+_LLM_META_H1_RE = re.compile(
+    r"^(?:文章生成任务|写作任务|撰写任务|生成任务|完整\s*Markdown\s*正文|Markdown\s*正文|正文|Article\s+Draft|Task\s+Output)$",
+    re.I,
+)
+
+
+def strip_llm_article_preamble(md_text: str) -> str:
+    """Deterministically strip conversational LLM task-framing preambles before the real article starts.
+
+    Example leaked preamble from free models:
+        # 文章生成任务
+        依据任务要求，我将撰写一篇关于...的微信专栏文章。
+        下面是完整的Markdown正文:
+        🏷️ 专栏：【计算实战】
+    """
+    text = (md_text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not text:
+        return text
+
+    # Unwrap outer ```markdown ... ``` fence if the whole response was fenced.
+    fence_m = re.match(r"^```(?:markdown|md)?\s*\n(.*?)\n```\s*$", text, flags=re.I | re.S)
+    if fence_m:
+        text = fence_m.group(1).strip()
+
+    lines = text.split("\n")
+    # Preserve any leading COLLECTION_PILLAR_ID comment before stripping preamble.
+    preserved_pillar_comments: list[str] = []
+    scan_limit = min(len(lines), 18)
+
+    # Strategy 1: If a clear meta transition line ("下面是完整的Markdown正文:") appears near the top,
+    # drop everything up through that transition line.
+    transition_idx: int | None = None
+    for idx in range(scan_limit):
+        s = lines[idx].strip()
+        if s.startswith("<!--") and "COLLECTION_PILLAR_ID:" in s:
+            preserved_pillar_comments.append(lines[idx])
+        if re.search(
+            r"(?:下面|以下)(?:是|为)?(?:完整的)?\s*Markdown\s*(?:正文|文章)?\s*[：:]?\s*$|^(?:完整文章如下|正文如下)\s*[：:]\s*$",
+            s,
+            re.I,
+        ):
+            transition_idx = idx
+    if transition_idx is not None and transition_idx + 1 < len(lines):
+        rest = "\n".join(lines[transition_idx + 1 :]).lstrip()
+        if preserved_pillar_comments and "COLLECTION_PILLAR_ID:" not in rest:
+            rest = "\n".join(preserved_pillar_comments) + "\n" + rest
+        return rest
+
+    # Strategy 2: If a column tag (`🏷️ 专栏：...`) appears within the first 15 lines AND
+    # lines before it contain LLM self-talk/meta H1 (e.g. `# 文章生成任务`, `依据任务要求...`),
+    # drop the preamble before the column tag.
+    col_idx: int | None = None
+    for idx in range(scan_limit):
+        s = lines[idx].strip()
+        if s.startswith("🏷️") or re.match(r"^专栏\s*[：:]", s):
+            col_idx = idx
+            break
+    if col_idx is not None and col_idx > 0:
+        before_block = "\n".join(lines[:col_idx])
+        has_chatter = bool(_LLM_PREAMBLE_LINE_RE.search(before_block)) or any(
+            ln.strip().startswith("# ") and _LLM_META_H1_RE.match(ln.strip()[2:].strip())
+            for ln in lines[:col_idx]
+        )
+        if has_chatter:
+            rest = "\n".join(lines[col_idx:]).lstrip()
+            if preserved_pillar_comments and "COLLECTION_PILLAR_ID:" not in rest:
+                rest = "\n".join(preserved_pillar_comments) + "\n" + rest
+            return rest
+
+    # Strategy 3: Strip leading chatter lines / meta H1 at the very top even without a column tag.
+    drop_until = 0
+    for idx in range(min(len(lines), 8)):
+        s = lines[idx].strip()
+        if not s:
+            if drop_until > 0:
+                drop_until = idx + 1
+            continue
+        if s.startswith("# ") and _LLM_META_H1_RE.match(s[2:].strip()):
+            drop_until = idx + 1
+            continue
+        if _LLM_PREAMBLE_LINE_RE.search(s):
+            drop_until = idx + 1
+            continue
+        break
+    if drop_until > 0 and drop_until < len(lines):
+        rest = "\n".join(lines[drop_until:]).lstrip()
+        if preserved_pillar_comments and "COLLECTION_PILLAR_ID:" not in rest:
+            rest = "\n".join(preserved_pillar_comments) + "\n" + rest
+        return rest
+
+    return text
+
+
 def extract_meta_from_markdown(md_text: str, fallback_title: str) -> tuple[str, str, str]:
     """Extracts title, digest and clean markdown body."""
-    lines = md_text.strip().split("\n")
+    cleaned_md = strip_llm_article_preamble(md_text)
+    lines = cleaned_md.strip().split("\n")
     title = fallback_title
     digest = ""
     body_lines = []
@@ -161,7 +259,9 @@ def extract_meta_from_markdown(md_text: str, fallback_title: str) -> tuple[str, 
     for line in lines:
         stripped = line.strip()
         if stripped.startswith("# ") and title == fallback_title:
-            title = stripped[2:].strip()
+            cand_title = stripped[2:].strip()
+            if not _LLM_META_H1_RE.match(cand_title):
+                title = cand_title
             continue
         if stripped.startswith("<!--") and "COLLECTION_PILLAR_ID:" in stripped:
             continue
@@ -174,7 +274,7 @@ def extract_meta_from_markdown(md_text: str, fallback_title: str) -> tuple[str, 
     if not digest:
         digest = body_md[:100].replace("#", "").replace("\n", " ").strip()
     title = truncate_wechat_title(title, 58)
-    if len(title) < 4:
+    if len(title) < 4 or _LLM_META_H1_RE.match(title):
         title = truncate_wechat_title(fallback_title, 58)
     return title, digest[:120], body_md
 

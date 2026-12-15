@@ -105,3 +105,37 @@ def test_sanitize_wechat_title_unwraps_literal_prompt_brackets_but_keeps_crystal
 
     crystal = "构筑单一 [0001] 取向锌负极消除晶格错配"
     assert lt.sanitize_wechat_title(crystal) == crystal
+
+
+def test_extract_meta_strips_llm_conversational_preamble_and_meta_h1():
+    from scripts import run_daily_draft as rdd
+
+    leaked_md = (
+        "# 文章生成任务\n\n"
+        "依据任务要求，我将撰写一篇关于AI4S开源工具与表征计算实操——微动力学模拟与火山图绘制框架"
+        "（聚焦：本地轻量部署与自动化工作流）的微信专栏文章。文章将严格避免与已完成文章主题、方法、案例重复，确保原创性与新意。\n\n"
+        "下面是完整的Markdown正文:\n\n"
+        "🏷️ 专栏：【计算实战】\n"
+        "# 微动力学模拟与火山图绘制：本地轻量部署与自动化工作流实战\n\n"
+        "> 在催化材料设计与功能材料筛选的浩瀚海洋中，微动力学模拟起着关键作用。\n\n"
+        "## 1. 核心数学模型\n正文内容。\n"
+    )
+    title, digest, body_md = rdd.extract_meta_from_markdown(
+        leaked_md, "AI4S开源工具与表征计算实操：微动力学模拟与火山图绘制"
+    )
+    assert title == "微动力学模拟与火山图绘制：本地轻量部署与自动化工作流实战"
+    assert "文章生成任务" not in title
+    assert "依据任务要求" not in body_md
+    assert "下面是完整的Markdown正文" not in body_md
+    assert "🏷️ 专栏：【计算实战】" in body_md
+    assert "微动力学模拟起着关键作用" in digest
+
+    # Even when the LLM omitted a second H1 after stripping the preamble, fallback_title is used cleanly.
+    leaked_no_second_h1 = leaked_md.replace(
+        "# 微动力学模拟与火山图绘制：本地轻量部署与自动化工作流实战\n\n", ""
+    )
+    title2, _digest2, body2 = rdd.extract_meta_from_markdown(
+        leaked_no_second_h1, "AI4S开源工具与表征计算实操：微动力学模拟与火山图绘制"
+    )
+    assert title2 == "AI4S开源工具与表征计算实操：微动力学模拟与火山图绘制"
+    assert "依据任务要求" not in body2
