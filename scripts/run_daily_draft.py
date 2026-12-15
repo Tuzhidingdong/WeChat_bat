@@ -2335,7 +2335,12 @@ def _run_stage6_dedup_cycle(
                 pillar_id = extract_collection_pillar_id(markdown, plan_item.get("collection_pillar_id"))
                 if slot == 1:
                     from scripts.figure_caption_contract import ensure_slot1_authentic_metadata_card
-                    body_md = ensure_slot1_authentic_metadata_card(body_md, bundle.get("meta"))
+                    bundle_meta = (
+                        _load_run_json(bundle_json_path).get("meta")
+                        if bundle_json_path and bundle_json_path.is_file()
+                        else {}
+                    ) or {}
+                    body_md = ensure_slot1_authentic_metadata_card(body_md, bundle_meta)
                 html_body = render(body_md, metadata={"account_key": account_name, "pillar_id": pillar_id})
                 cover = (assets_manifest.get("covers") or {}).get(f"slot{slot}") or {
                     "file_id": "", "cdn_url": "", "cover_name": "",
