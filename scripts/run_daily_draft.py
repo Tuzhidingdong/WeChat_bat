@@ -564,6 +564,22 @@ def _run_daily_pipeline_impl(
         item.setdefault("slot_type", item.get("type", "secondary"))
     bundle_plan[0]["paper_dir"] = str(paper_dir)
     bundle_plan[0]["doi"] = doi
+    # Strictly align Slot 1 topic/domain metadata to the actual harvested paper
+    # so rotated pillar sub-topics never contaminate the Slot 1 Writer prompt or title.
+    harvested_title = str((bundle.get("meta") or {}).get("title") or paper_meta.get("title") or "").strip()
+    harvested_journal = str((bundle.get("meta") or {}).get("journal") or paper_meta.get("journal") or "").strip()
+    if harvested_title:
+        bundle_plan[0]["topic_name"] = f"最新顶刊文献精读：{harvested_title}"
+        bundle_plan[0]["domain_tag"] = f"{harvested_journal} 论文精读" if harvested_journal else "前沿顶刊论文精读"
+        bundle_plan[0]["angle_tag"] = ""
+        bundle_plan[0].pop("custom_topic", None)
+        bundle_plan[0].pop("custom_instructions", None)
+        if isinstance(bundle_plan[0].get("micro_tags"), dict):
+            bundle_plan[0]["micro_tags"] = {
+                **bundle_plan[0]["micro_tags"],
+                "domain": bundle_plan[0]["domain_tag"],
+                "angle": "",
+            }
     for item in bundle_plan:
         item.setdefault(
             "topic_name",
@@ -2318,6 +2334,13 @@ def _run_stage6_dedup_cycle(
                 title, digest, body_md = extract_meta_from_markdown(markdown, plan_item.get("topic_name", f"Slot {slot}"))
                 pillar_id = extract_collection_pillar_id(markdown, plan_item.get("collection_pillar_id"))
                 html_body = render(body_md, metadata={"account_key": account_name, "pillar_id": pillar_id})
+                from scripts.figure_caption_contract import (
+                    assert_no_leaked_internal_markers,
+                    validate_slot1_metadata_card,
+                )
+                assert_no_leaked_internal_markers(html_body, context=f"Slot{slot}HTML")
+                if slot == 1:
+                    validate_slot1_metadata_card(html_body, doi)
                 cover = (assets_manifest.get("covers") or {}).get(f"slot{slot}") or {
                     "file_id": "", "cdn_url": "", "cover_name": "",
                 }

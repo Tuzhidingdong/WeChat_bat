@@ -10098,13 +10098,21 @@ def run_free_writer_worker(
             if zh_shards
             else ""
         )
+        paper_title_gt = str(meta.get("title") or "").strip()
+        paper_journal_gt = str(meta.get("journal") or "").strip()
+        if paper_title_gt:
+            topic = f"最新顶刊文献精读：{paper_title_gt}"
+            micro_tags["domain"] = f"{paper_journal_gt} 论文精读" if paper_journal_gt else "前沿顶刊论文精读"
+            micro_tags["angle"] = ""
         stage2_grounding_block = (
             f"\nMANDATORY STAGE 2 & STAGE 3 GROUND-TRUTH LITERATURE REQUIREMENTS (SLOT 1):\n"
+            f"- STRICT SINGLE-PAPER GROUNDING: Your title, digest, and every paragraph MUST strictly reflect ONLY this Source Paper. NEVER import, blend, or fabricate any unrelated research topic, material system, or growth mechanism not present in this paper.\n"
             f"- Source Paper Title: {meta.get('title')}\n"
             f"- Journal & Year: {meta.get('journal')} ({meta.get('year')})\n"
             f"- DOI: {meta.get('doi')}\n"
             f"- Authors: {', '.join(meta.get('authors', []))}\n"
             f"- Institutions: {', '.join(meta.get('institutions', []))}\n"
+            f"- MANDATORY METADATA CARD: You MUST include an authentic `**文献信息：**` section near the end of the article containing the exact Source Paper Title, Journal & Year, Authors/Institutions, and exact DOI `{meta.get('doi')}`.\n"
             f"- FIGURE PLACEMENT SLOTS (MANDATORY):\n"
             f"  At the exact position where each figure belongs in the article narrative, emit exactly one standalone marker line with literal form <!-- FIGURE_CAPTION_SLOT: N -->, replacing N with that FIGURE_ID.\n"
             f"  Emit all {len(figs)} markers exactly once, in ascending native PDF order. Do NOT create Markdown image rows, copy captions, translate captions, shorten captions, or add alt text. Python inserts the complete approved translated caption and real CDN URL deterministically.\n"
@@ -10132,7 +10140,7 @@ def run_free_writer_worker(
             "<<<EXISTING_DRAFT_END>>>\n"
         )
 
-    custom_topic_block = build_custom_topic_prompt_block(slot_info)
+    custom_topic_block = "" if slot_num == 1 else build_custom_topic_prompt_block(slot_info)
     secondary_source_block = _build_secondary_source_prompt_block(slot_info) if slot_num != 1 else ""
     anti_reuse_block = ""
     if slot_num != 1:
@@ -10148,10 +10156,11 @@ def run_free_writer_worker(
     slot_source_meta = _extract_slot_source_metadata(slot_info) if slot_num != 1 else {}
     if slot_num == 1:
         title_rule = (
-            "2. Top-level # Title: Strictly use attractive scholar/journal syntax "
-            "`[知名学者/团队] [最新/发表] [顶刊简称]：[纯中文核心机理与突破]`. "
-            "Title must be 100% natural, complete, fluent Chinese (keep only standard chemical formulas, elements, or acronyms like DFT, XRD, CCSD(T)), "
-            "and strictly between 28 and 54 characters in length so it fits WeChat's title limit naturally without any truncation."
+            "2. Top-level # Title: Write one fluent, natural Chinese headline grounded strictly in the Source Paper above "
+            "(e.g. `康奈尔大学团队最新发表于Nano Letters：氮化钛/蓝宝石界面的三维位错网络重构与原子尺度机制`). "
+            "Do NOT output literal square-bracket placeholders like `[团队] [最新] [期刊]：[...]`. "
+            "Keep only standard chemical formulas, elements, or acronyms like DFT, XRD, CCSD(T), "
+            "and keep length strictly between 24 and 54 characters so it fits WeChat's title limit naturally without truncation."
         )
     elif slot_source_meta.get("source_backed"):
         title_rule = (
@@ -11819,7 +11828,10 @@ def orchestrate_editor_review(
 
         from scripts.figure_caption_contract import (
             assemble_slot1_figure_captions,
+            assert_no_leaked_internal_markers,
             build_approved_figure_caption_map,
+            ensure_slot1_authentic_metadata_card,
+            validate_slot1_metadata_card,
         )
         full_translation_bytes = None
         if is_three_round_finalized:
@@ -11847,6 +11859,9 @@ def orchestrate_editor_review(
             original, bundle, approved_caption_map, figures_cdn_map or {},
             diagnostics=assembly_diagnostics,
         )
+        assembled = ensure_slot1_authentic_metadata_card(assembled, bundle.get("meta"))
+        validate_slot1_metadata_card(assembled, str((bundle.get("meta") or {}).get("doi") or ""))
+        assert_no_leaked_internal_markers(assembled, context="Slot1Assembly")
         if assembled != original:
             _atomic_write_text(slot1_path, assembled)
         if not slot1_manifest_path.is_file():

@@ -16,6 +16,17 @@ from typing import Any
 
 
 _MARKER_RE = re.compile(r"^\s*<!--\s*FIGURE_CAPTION_SLOT:\s*(\d+)\s*-->\s*$")
+_INLINE_MARKER_RE = re.compile(
+    r"(?:<!--|&lt;!--)\s*FIGURE_CAPTION_SLOT:\s*(\d+)\s*(?:-->|--&gt;)",
+    re.I,
+)
+_LEAKED_INTERNAL_MARKER_RE = re.compile(
+    r"(?:<!--|&lt;!--)\s*(?:FIGURE_CAPTION_SLOT|COLLECTION_PILLAR_ID)\b.*?(?:-->|--&gt;)"
+    r"|\bFIGURE_CAPTION_SLOT\s*:\s*\d+"
+    r"|\{\{FIG\d+_URL\}\}"
+    r"|<<<EXISTING_DRAFT_(?:BEGIN|END)>>>",
+    re.I,
+)
 _IMAGE_RE = re.compile(r"^\s*!\[(.*?)\]\((https?://[^)\s]+)\)\s*$")
 _FIGURE_ALT_RE = re.compile(r"(?i)^\s*(?:图\s*|Fig(?:ure)?\.?\s*)(\d+)\b")
 _FIGURE_ID_RE = re.compile(r"^[ \t]*FIGURE_ID:[ \t]*(\d+)[ \t]*$")
@@ -407,6 +418,94 @@ def _canonical_image_line(fid: int, caption: str, cdn_url: str) -> str:
     return f"![图 {fid} ｜ {safe_caption}]({cdn_url})"
 
 
+def _normalize_inline_caption_markers(markdown: str) -> str:
+    """Promote any inline or HTML-escaped FIGURE_CAPTION_SLOT markers onto standalone lines.
+
+    Prevents paragraph-trailing markers (e.g. `如图所示。<!-- FIGURE_CAPTION_SLOT: 1 -->`)
+    from bypassing `_MARKER_RE` and leaking into the rendered WeChat HTML.
+    """
+    normalized_lines: list[str] = []
+    for raw_line in (markdown or "").replace("\r\n", "\n").replace("\r", "\n").splitlines():
+        if _MARKER_RE.match(raw_line):
+            normalized_lines.append(raw_line)
+            continue
+        matches = list(_INLINE_MARKER_RE.finditer(raw_line))
+        if not matches:
+            normalized_lines.append(raw_line)
+            continue
+        prose = _INLINE_MARKER_RE.sub("", raw_line).rstrip()
+        if prose.strip():
+            normalized_lines.append(prose)
+        for m in matches:
+            normalized_lines.append(f"<!-- FIGURE_CAPTION_SLOT: {int(m.group(1))} -->")
+    return "\n".join(normalized_lines)
+
+
+def assert_no_leaked_internal_markers(text: str, *, context: str = "") -> None:
+    """Fail closed if any raw or HTML-escaped internal workflow marker leaks into output."""
+    match = _LEAKED_INTERNAL_MARKER_RE.search(text or "")
+    if match:
+        prefix = f"[{context}] " if context else ""
+        raise ValueError(
+            f"{prefix}Leaked internal workflow marker detected in article output: {match.group(0)!r}"
+        )
+
+
+def ensure_slot1_authentic_metadata_card(markdown: str, paper_meta: dict[str, Any] | None) -> str:
+    """Guarantee Slot 1 includes a ground-truth `文献信息：` metadata card with title, journal, authors, and DOI."""
+    text = (markdown or "").replace("\r\n", "\n").replace("\r", "\n")
+    meta = paper_meta if isinstance(paper_meta, dict) else {}
+    doi = str(meta.get("doi") or "").replace("https://doi.org/", "").strip()
+    title = str(meta.get("title") or "").strip()
+    journal = str(meta.get("journal") or "").strip()
+    year = str(meta.get("year") or meta.get("publication_year") or "").strip()
+    authors_list = [str(a).strip() for a in (meta.get("authors") or []) if str(a).strip()]
+    inst_list = [str(i).strip() for i in (meta.get("institutions") or []) if str(i).strip()]
+
+    has_label = bool(re.search(r"文献信息\s*[：:]", text))
+    has_doi = (not doi) or (doi.lower() in text.lower())
+    if has_label and has_doi:
+        return text
+
+    card_lines = ["---", "", "**文献信息：**"]
+    if title:
+        card_lines.append(f"- **论文标题**：{title}")
+    if journal:
+        j_str = f"{journal} ({year})" if year else journal
+        card_lines.append(f"- **发表期刊**：{j_str}")
+    if authors_list:
+        author_str = ", ".join(authors_list[:6]) + (" et al." if len(authors_list) > 6 else "")
+        if inst_list:
+            author_str = f"{author_str}（{inst_list[0]}）"
+        card_lines.append(f"- **作者团队**：{author_str}")
+    elif inst_list:
+        card_lines.append(f"- **研究机构**：{inst_list[0]}")
+    if doi:
+        card_lines.append(f"- **DOI**：{doi}")
+    card_block = "\n".join(card_lines)
+
+    # Insert right before bottom byline (`撰文：...`) if present, else append cleanly at the end.
+    byline_pat = re.compile(r"(?m)^\s*(?:撰文|作者|编辑)\s*[：:]")
+    m = byline_pat.search(text)
+    if m:
+        before = text[: m.start()].rstrip()
+        after = text[m.start() :].lstrip()
+        return f"{before}\n\n{card_block}\n\n{after}\n"
+    return f"{text.rstrip()}\n\n{card_block}\n"
+
+
+def validate_slot1_metadata_card(text: str, doi: str = "") -> None:
+    """Hard gate verifying Slot 1 contains an authentic `文献信息` card and matching DOI."""
+    body = text or ""
+    if not re.search(r"文献信息", body):
+        raise ValueError("[ACADEMIC_METADATA_MISSING] Slot 1 is missing the mandatory '文献信息' metadata card.")
+    clean_doi = (doi or "").replace("https://doi.org/", "").strip()
+    if clean_doi and clean_doi.lower() not in body.lower():
+        raise ValueError(
+            f"[ACADEMIC_METADATA_MISSING] Slot 1 metadata card is missing the authentic paper DOI '{clean_doi}'."
+        )
+
+
 def assemble_slot1_figure_captions(
     markdown: str,
     bundle: dict[str, Any],
@@ -442,7 +541,7 @@ def assemble_slot1_figure_captions(
     if len(set(cdn_map.values())) != len(cdn_map):
         raise ValueError("Two or more figure IDs are bound to the same CDN URL.")
 
-    lines = (markdown or "").splitlines()
+    lines = _normalize_inline_caption_markers(markdown or "").splitlines()
     figure_lines: dict[int, list[int]] = {fid: [] for fid in expected_ids}
     marker_lines: dict[int, list[int]] = {fid: [] for fid in expected_ids}
     assembly_diagnostics = diagnostics if diagnostics is not None else []
@@ -528,12 +627,14 @@ def assemble_slot1_figure_captions(
         assembled.extend((insertions[len(lines)], ""))
 
     output = "\n".join(assembled).strip() + "\n"
+    if _INLINE_MARKER_RE.search(output) or re.search(r"\bFIGURE_CAPTION_SLOT\b", output, re.I):
+        raise ValueError("Unresolved inline or standalone FIGURE_CAPTION_SLOT marker remains after assembly.")
     actual_ids: list[int] = []
     actual_urls: dict[int, list[str]] = {fid: [] for fid in expected_ids}
     for line in output.splitlines():
         image = _IMAGE_RE.match(line)
         if not image:
-            if _MARKER_RE.match(line):
+            if _MARKER_RE.match(line) or _INLINE_MARKER_RE.search(line):
                 raise ValueError("Unresolved FIGURE_CAPTION_SLOT marker remains after assembly.")
             continue
         id_match = _FIGURE_ALT_RE.match(image.group(1))

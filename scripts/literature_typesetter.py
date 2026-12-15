@@ -719,6 +719,14 @@ def sanitize_wechat_title(title: str, max_len: int = 58) -> str:
         t = cleaned
     t = t.strip("“”\"'` ")
 
+    # Unwrap literal LLM template brackets copied from prompt syntax, e.g.:
+    # '[N. T. Saunders 团队] [最新] [PRL]：[自组织缺陷相与纳米项链结构]'
+    # (preserve single scientific crystal indices like '[0001]' or '[111]').
+    if len(re.findall(r"\[[^\]]{2,}\]", t)) >= 2:
+        t = re.sub(r"\[(?![0-9,\-\s]{3,6}\])([^\]]+)\]", r"\1", t)
+        t = re.sub(r"\s+", " ", t).strip()
+        t = re.sub(r"\s*([：:])\s*", r"\1", t)
+
     # Strip leaked raw English paper/news title appended after a Chinese headline,
     # e.g. '学术生态观察与青年科研成长 · Development of hybrid inorganic oxyhalide'.
     # Keep short scientific acronyms/journal tags (<= 2 English words).
