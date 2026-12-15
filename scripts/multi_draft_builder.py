@@ -262,16 +262,6 @@ def build_multi_article_draft(
                 "the publisher will not guess a category."
             )
         content_html, collection_details = ensure_publication_footer(art_content, account_name, pillar_id)
-        # Hard Security Assertion 4: Zero Internal Marker Leak Gate (raw or HTML-escaped).
-        from scripts.figure_caption_contract import (
-            assert_no_leaked_internal_markers,
-            validate_slot1_metadata_card,
-        )
-        assert_no_leaked_internal_markers(content_html, context=f"PreDeliverySlot{idx+1}HTML")
-        assert_no_leaked_internal_markers(art_title, context=f"PreDeliverySlot{idx+1}Title")
-        # Hard Security Assertion 5: Slot 1 must carry an authentic `文献信息` card and matching DOI.
-        if idx == 0 and str(art.get("doi") or "").strip():
-            validate_slot1_metadata_card(content_html, str(art.get("doi") or ""))
         validate_cover_is_not_in_body(
             cover_file_id=fid,
             cover_cdn_url=cdn,

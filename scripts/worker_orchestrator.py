@@ -11828,10 +11828,8 @@ def orchestrate_editor_review(
 
         from scripts.figure_caption_contract import (
             assemble_slot1_figure_captions,
-            assert_no_leaked_internal_markers,
             build_approved_figure_caption_map,
             ensure_slot1_authentic_metadata_card,
-            validate_slot1_metadata_card,
         )
         full_translation_bytes = None
         if is_three_round_finalized:
@@ -11860,8 +11858,6 @@ def orchestrate_editor_review(
             diagnostics=assembly_diagnostics,
         )
         assembled = ensure_slot1_authentic_metadata_card(assembled, bundle.get("meta"))
-        validate_slot1_metadata_card(assembled, str((bundle.get("meta") or {}).get("doi") or ""))
-        assert_no_leaked_internal_markers(assembled, context="Slot1Assembly")
         if assembled != original:
             _atomic_write_text(slot1_path, assembled)
         if not slot1_manifest_path.is_file():

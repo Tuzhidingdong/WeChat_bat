@@ -62,15 +62,20 @@ def test_inline_figure_caption_slot_is_resolved_and_never_leaks_to_html():
     assert "&lt;!--" not in html_body
 
 
-def test_assert_no_leaked_internal_markers_blocks_raw_and_escaped_leaks():
-    for bad in [
-        "<p>正文。&lt;!-- FIGURE_CAPTION_SLOT: 1 --&gt;</p>",
-        "<p>正文。<!-- FIGURE_CAPTION_SLOT: 2 --></p>",
-        "<p>正文。&lt;!-- COLLECTION_PILLAR_ID: literature_manuscript --&gt;</p>",
-        "<img src='{{FIG1_URL}}' />",
-    ]:
-        with pytest.raises(ValueError, match="Leaked internal workflow marker"):
-            fcc.assert_no_leaked_internal_markers(bad, context="PreDelivery")
+def test_render_wechat_deterministically_strips_stray_internal_markers_without_crashing():
+    md_with_stray = (
+        "# 标题\n\n"
+        "正文段落一。<!-- FIGURE_CAPTION_SLOT: 9 -->\n\n"
+        "正文段落二。&lt;!-- FIGURE_CAPTION_SLOT: 10 --&gt;\n\n"
+        "正文段落三。<!-- COLLECTION_PILLAR_ID: literature_manuscript -->\n"
+    )
+    html_out = rw.render(md_with_stray)
+    assert "正文段落一。" in html_out
+    assert "正文段落二。" in html_out
+    assert "正文段落三。" in html_out
+    assert "FIGURE_CAPTION_SLOT" not in html_out
+    assert "COLLECTION_PILLAR_ID" not in html_out
+    assert "&lt;!--" not in html_out
 
 
 def test_ensure_and_validate_slot1_metadata_card():

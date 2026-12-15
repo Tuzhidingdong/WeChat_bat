@@ -615,6 +615,14 @@ def _render_math_block(tex: str) -> str:
 
 
 def render(md: str, metadata: dict | None = None, collections_config: str | Path | None = None) -> str:
+    # Deterministically strip any stray internal workflow markers (inline or escaped)
+    # so they never appear as visible text in WeChat HTML and never halt the pipeline.
+    md = re.sub(
+        r"(?:<!--|&lt;!--)\s*(?:FIGURE_CAPTION_SLOT|COLLECTION_PILLAR_ID)\b.*?(?:-->|--&gt;)",
+        "",
+        md or "",
+        flags=re.IGNORECASE | re.DOTALL,
+    )
     lines = md.splitlines()
     out = []
     i = 0

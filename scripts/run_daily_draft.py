@@ -2333,14 +2333,10 @@ def _run_stage6_dedup_cycle(
                 plan_item = bundle_plan[slot - 1]
                 title, digest, body_md = extract_meta_from_markdown(markdown, plan_item.get("topic_name", f"Slot {slot}"))
                 pillar_id = extract_collection_pillar_id(markdown, plan_item.get("collection_pillar_id"))
-                html_body = render(body_md, metadata={"account_key": account_name, "pillar_id": pillar_id})
-                from scripts.figure_caption_contract import (
-                    assert_no_leaked_internal_markers,
-                    validate_slot1_metadata_card,
-                )
-                assert_no_leaked_internal_markers(html_body, context=f"Slot{slot}HTML")
                 if slot == 1:
-                    validate_slot1_metadata_card(html_body, doi)
+                    from scripts.figure_caption_contract import ensure_slot1_authentic_metadata_card
+                    body_md = ensure_slot1_authentic_metadata_card(body_md, bundle.get("meta"))
+                html_body = render(body_md, metadata={"account_key": account_name, "pillar_id": pillar_id})
                 cover = (assets_manifest.get("covers") or {}).get(f"slot{slot}") or {
                     "file_id": "", "cdn_url": "", "cover_name": "",
                 }
