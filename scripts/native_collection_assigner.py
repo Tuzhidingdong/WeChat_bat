@@ -294,6 +294,212 @@ def _select_one_collection(page, selectors: dict, target: dict, unassigned_text:
         )
 
 
+def _read_original_status(page) -> str:
+    """Read the current article's WeChat original-declaration status ('DECLARED', 'UNDECLARED', or 'UNAVAILABLE')."""
+    try:
+        status = page.evaluate(
+            """() => {
+              const norm = (s) => String(s || "").replace(/\\s+/g, " ").trim();
+              const isVisible = (el) => {
+                if (!el) return false;
+                const st = window.getComputedStyle(el);
+                if (!st || st.display === "none" || st.visibility === "hidden" || st.opacity === "0") return false;
+                const r = el.getBoundingClientRect();
+                return r.width > 0 && r.height > 0;
+              };
+              // Find the '原创' setting row in the WeChat draft editor
+              const rows = [...document.querySelectorAll(
+                ".original_area, .js_original_area, #js_original, .setting-group__item, .weui-desktop-form__control-group, .appmsg_setting_item, div, section, li"
+              )];
+              for (const row of rows) {
+                if (!isVisible(row)) continue;
+                const txt = norm(row.innerText || row.textContent);
+                if (!txt || txt.length > 160) continue;
+                if (!txt.includes("原创")) continue;
+                if (txt.includes("赞赏") && txt.includes("声明原创后才可开启") && !txt.includes("未声明") && !txt.includes("文字原创")) continue;
+                if (txt.includes("文字原创") || txt.includes("已声明")) return "DECLARED";
+                if (txt.includes("未声明")) return "UNDECLARED";
+              }
+              return "UNAVAILABLE";
+            }"""
+        )
+        return str(status or "UNAVAILABLE")
+    except Exception:
+        return "UNAVAILABLE"
+
+
+def _declare_original_on_current_article(page, target: dict) -> str:
+    """Declare '文字原创' on the currently selected article (Slots 2-4 only; Slot 1 is never declared).
+
+    Follows the live WeChat draft editor flow:
+    1. Click '未声明' in the '原创' setting row;
+    2. Ensure '文字原创' radio is selected;
+    3. Check '我已阅读并同意《微信公众平台原创声明及相关功能使用协议》';
+    4. Click '确定' and verify the row updates from '未声明' to '文字原创'/'已声明'.
+    Non-blocking: if the UI is unavailable, returns a diagnostic status without failing draft/collection save.
+    """
+    slot = int(target.get("slot") or 0)
+    if slot <= 1:
+        return "SKIPPED_SLOT1"
+
+    current = _read_original_status(page)
+    if current == "DECLARED":
+        return "ALREADY_DECLARED"
+    if current != "UNDECLARED":
+        return "UNAVAILABLE"
+
+    try:
+        # Click the '未声明' trigger inside the visible '原创' row
+        clicked = page.evaluate(
+            """() => {
+              const norm = (s) => String(s || "").replace(/\\s+/g, " ").trim();
+              const isVisible = (el) => {
+                if (!el) return false;
+                const st = window.getComputedStyle(el);
+                if (!st || st.display === "none" || st.visibility === "hidden" || st.opacity === "0") return false;
+                const r = el.getBoundingClientRect();
+                return r.width > 0 && r.height > 0;
+              };
+              const candidates = [...document.querySelectorAll("a, span, div, button")].filter((el) => {
+                if (!isVisible(el)) return false;
+                const t = norm(el.innerText || el.textContent);
+                return t === "未声明" || t === "未声明 >" || t === "未声明>";
+              });
+              // Pick the deepest visible '未声明' element (avoid clicking a giant outer container)
+              candidates.sort((a, b) => a.querySelectorAll("*").length - b.querySelectorAll("*").length);
+              if (candidates.length > 0) {
+                candidates[0].scrollIntoView({ block: "center" });
+                candidates[0].click();
+                return true;
+              }
+              return false;
+            }"""
+        )
+        if not clicked:
+            return "TRIGGER_NOT_FOUND"
+
+        # Wait for the '原创' modal dialog containing '声明类型' / '我已阅读并同意'
+        page.wait_for_function(
+            """() => {
+              const txt = document.body?.innerText || "";
+              return txt.includes("声明类型") && txt.includes("我已阅读并同意");
+            }""",
+            timeout=8000,
+        )
+        page.wait_for_timeout(300)
+
+        # In the modal: ensure '文字原创' is selected, check the agreement box, and click '确定'
+        modal_result = page.evaluate(
+            """() => {
+              const norm = (s) => String(s || "").replace(/\\s+/g, " ").trim();
+              const isVisible = (el) => {
+                if (!el) return false;
+                const st = window.getComputedStyle(el);
+                if (!st || st.display === "none" || st.visibility === "hidden" || st.opacity === "0") return false;
+                const r = el.getBoundingClientRect();
+                return r.width > 0 && r.height > 0;
+              };
+              // Locate the visible modal dialog containing '我已阅读并同意'
+              const dialogs = [...document.querySelectorAll(
+                ".weui-desktop-dialog, .original_dialog, [role='dialog'], .dialog_wrp, div"
+              )].filter((el) => {
+                if (!isVisible(el)) return false;
+                const t = norm(el.innerText || el.textContent);
+                return t.includes("声明类型") && t.includes("我已阅读并同意") && t.includes("确定");
+              });
+              dialogs.sort((a, b) => a.querySelectorAll("*").length - b.querySelectorAll("*").length);
+              const dlg = dialogs[0];
+              if (!dlg) return "DIALOG_NOT_FOUND";
+
+              // 1. Ensure '文字原创' radio is selected
+              const textOrigLabels = [...dlg.querySelectorAll("label, span, div")].filter((el) => {
+                if (!isVisible(el)) return false;
+                return norm(el.innerText || el.textContent) === "文字原创";
+              });
+              if (textOrigLabels.length > 0) {
+                const input = textOrigLabels[0].closest("label")?.querySelector("input[type='radio']");
+                if (!input || !input.checked) {
+                  textOrigLabels[0].click();
+                }
+              }
+
+              // 2. Check the agreement checkbox ('我已阅读并同意...')
+              let checkedAgreement = false;
+              const checkboxes = [...dlg.querySelectorAll("input[type='checkbox']")];
+              for (const cb of checkboxes) {
+                const parentTxt = norm((cb.closest("label") || cb.parentElement)?.innerText || "");
+                if (parentTxt.includes("我已阅读并同意") || checkboxes.length === 1) {
+                  if (!cb.checked) {
+                    const lbl = cb.closest("label");
+                    if (lbl && isVisible(lbl)) lbl.click();
+                    else cb.click();
+                  }
+                  checkedAgreement = true;
+                  break;
+                }
+              }
+              if (!checkedAgreement) {
+                const agreeLabels = [...dlg.querySelectorAll("label, i, span")].filter((el) => {
+                  if (!isVisible(el)) return false;
+                  const t = norm(el.innerText || el.textContent);
+                  return t.includes("我已阅读并同意");
+                });
+                if (agreeLabels.length > 0) {
+                  agreeLabels[0].click();
+                  checkedAgreement = true;
+                }
+              }
+              if (!checkedAgreement) return "AGREEMENT_CHECKBOX_NOT_FOUND";
+              return "READY_TO_CONFIRM";
+            }"""
+        )
+        if modal_result != "READY_TO_CONFIRM":
+            return str(modal_result)
+
+        page.wait_for_timeout(250)
+        # 3. Click the visible '确定' button inside the original-declaration dialog
+        confirmed = page.evaluate(
+            """() => {
+              const norm = (s) => String(s || "").replace(/\\s+/g, " ").trim();
+              const isVisible = (el) => {
+                if (!el) return false;
+                const st = window.getComputedStyle(el);
+                if (!st || st.display === "none" || st.visibility === "hidden" || st.opacity === "0") return false;
+                const r = el.getBoundingClientRect();
+                return r.width > 0 && r.height > 0;
+              };
+              const dialogs = [...document.querySelectorAll(
+                ".weui-desktop-dialog, .original_dialog, [role='dialog'], .dialog_wrp, div"
+              )].filter((el) => {
+                if (!isVisible(el)) return false;
+                const t = norm(el.innerText || el.textContent);
+                return t.includes("声明类型") && t.includes("我已阅读并同意") && t.includes("确定");
+              });
+              dialogs.sort((a, b) => a.querySelectorAll("*").length - b.querySelectorAll("*").length);
+              const dlg = dialogs[0];
+              if (!dlg) return false;
+              const btns = [...dlg.querySelectorAll("button, a")].filter((el) => {
+                if (!isVisible(el)) return false;
+                return norm(el.innerText || el.textContent) === "确定";
+              });
+              if (btns.length > 0) {
+                btns[0].click();
+                return true;
+              }
+              return false;
+            }"""
+        )
+        if not confirmed:
+            return "CONFIRM_BUTTON_NOT_FOUND"
+
+        page.wait_for_timeout(800)
+        after = _read_original_status(page)
+        return "DECLARED_TEXT_ORIGINAL" if after == "DECLARED" else f"POST_CONFIRM_{after}"
+    except Exception as exc:
+        print(f"  [OriginalDeclare] Warning on slot {slot}: {exc}")
+        return f"ERROR:{type(exc).__name__}"
+
+
 def _open_collection_settings(page, selectors: dict, target: dict) -> None:
     """Follow the confirmed UI path: Next -> More Settings -> Collection."""
     configured_next = str(selectors.get("collection_next_step") or "").strip()
@@ -410,12 +616,19 @@ def assign_native_collections_on_page(
 
     # Each article follows the confirmed UI path. Already-correct assignments remain idempotent.
     slot_errors: list[str] = []
+    original_actions: dict[int, str] = {}
     for batch_attempt in range(2):
         slot_errors = []
         transient_retry = False
         for target in targets:
             try:
                 _current_article(page, selectors, target)
+                slot_num = int(target.get("slot") or 0)
+                if slot_num >= 2:
+                    orig_res = _declare_original_on_current_article(page, target)
+                    original_actions[slot_num] = orig_res
+                else:
+                    original_actions[slot_num] = "SKIPPED_SLOT1"
                 selected = _read_selected_collection(page, selectors)
                 expected = target["collection_name"]
                 if selected == expected:
@@ -496,6 +709,8 @@ def assign_native_collections_on_page(
                 f"Persisted collection read-back failed for slot {target['slot']}: "
                 f"expected {target['collection_name']!r}, observed {observed!r}."
             )
+        slot_num = int(target.get("slot") or 0)
+        persisted_orig = "SKIPPED_SLOT1" if slot_num <= 1 else _read_original_status(page)
         verified.append({
             "slot": target["slot"],
             "title": target["title"],
@@ -503,6 +718,8 @@ def assign_native_collections_on_page(
             "album_id": target["album_id"],
             "collection_name": target["collection_name"],
             "status": "DRAFT_SELECTION_VERIFIED",
+            "original_status": persisted_orig,
+            "original_action": original_actions.get(slot_num, "SKIPPED_SLOT1" if slot_num <= 1 else "UNAVAILABLE"),
         })
     return {
         "collection_state": "DRAFT_SELECTION_VERIFIED",
