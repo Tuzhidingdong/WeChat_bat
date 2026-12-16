@@ -228,3 +228,42 @@ def test_get_account_weights_prefers_live_learning_state_over_taxonomy(tmp_path:
     # Fallback when learning state file does not exist
     fallback = get_account_weights(stale_taxonomy, "research_subscription", learning_state_path=tmp_path / "missing.json")
     assert fallback["pillars"]["academic_gossip_trends"]["avg_reward"] == 0.9
+
+
+def test_custom_job_slot_does_not_inherit_pitfall_headline_syntax(tmp_path: Path):
+    plan_path = _sample_weekly_plan(tmp_path)
+    base_slots = [
+        {"slot": 1, "type": "header", "pillar_id": "literature_translation", "collection_pillar_id": "literature_manuscript"},
+        {
+            "slot": 2,
+            "type": "secondary",
+            "pillar_id": "github_opensource",
+            "collection_pillar_id": "scientific_agents",
+            "angle_tag": "审稿避坑式实验参数协议",
+            "headline_syntax": "划重点：...避坑清单",
+        },
+        {"slot": 3, "type": "secondary", "pillar_id": "global_tech_news", "collection_pillar_id": "industrial_rd"},
+        {"slot": 4, "type": "secondary", "pillar_id": "domestic_science_news", "collection_pillar_id": "computational_chemistry"},
+    ]
+    out = _apply_strategy_to_slots("guoke_lowcarbon", base_slots, plan_path)
+    job_slot = next(s for s in out[1:] if s["pillar_id"] == "custom:job_digest")
+    assert "避坑" not in job_slot["angle_tag"]
+    assert "划重点" not in job_slot["headline_syntax"] or "严禁" in job_slot["headline_syntax"]
+    assert job_slot["micro_tags"]["angle"] == job_slot["angle_tag"]
+
+
+def test_record_model_attempt_tolerates_string_started_at(tmp_path: Path):
+    from scripts.worker_orchestrator import _record_model_attempt
+
+    # Must not raise TypeError: unsupported operand type(s) for -: 'float' and 'str'
+    _record_model_attempt(
+        str(tmp_path),
+        "reviewer",
+        "opencode/test-model",
+        "cli-test-123",
+        "translation_review_format_reoutput_ok",
+        "2026-12-17T02:04:56+08:00",  # type: ignore[arg-type]
+        "live",
+        {"name": "Test Model"},
+        {},
+    )

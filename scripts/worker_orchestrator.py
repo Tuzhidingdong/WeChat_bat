@@ -369,7 +369,11 @@ def _record_model_attempt(
             "model_status": candidate.get("model_status", "listed"),
             "job_id": job_id,
             "state": state,
-            "duration_seconds": round(max(0.0, time.monotonic() - started_at), 3),
+            "duration_seconds": (
+                round(max(0.0, time.monotonic() - started_at), 3)
+                if isinstance(started_at, (int, float))
+                else 0.0
+            ),
             "catalog_source": candidate.get("catalog_source", catalog_source),
             "catalog_fetched_at": candidate.get("catalog_fetched_at"),
             "catalog_snapshot_sha256": candidate.get("catalog_snapshot_sha256"),
@@ -6738,7 +6742,7 @@ def _request_reviewer_format_reoutput(
         parse_errors=parse_errors,
         review_path=review_path,
     )
-    attempt_started = datetime.now().astimezone().isoformat()
+    attempt_started = time.monotonic()
     candidate = _refresh_candidate_for_dispatch(project_root, "reviewer", candidate)
     model_id = candidate["model_id"]
     _throttle_worker_dispatch(payload_chars=len(reformat_prompt), model_id=model_id, role="reviewer")
@@ -10185,6 +10189,14 @@ def run_free_writer_worker(
             "Do NOT output literal square-bracket placeholders like `[团队] [最新] [期刊]：[...]`. "
             "Keep only standard chemical formulas, elements, or acronyms like DFT, XRD, CCSD(T), "
             "and keep length strictly between 24 and 54 characters so it fits WeChat's title limit naturally without truncation."
+        )
+    elif isinstance(slot_info.get("job_postings"), list) and slot_info.get("job_postings"):
+        title_rule = (
+            "2. Top-level # Title: MUST directly and unmistakably state that this is a live recruitment/job-opening roundup with application links "
+            "(e.g. `【职位速递】最新国内外材料与能源学术界10大热招岗位汇总（附投递链接）` or "
+            "`【职位速递】最新新能源与双碳产业界10大热招研发岗汇总（附投递链接）`). "
+            "STRICTLY FORBIDDEN from using misleading guide/pitfall words such as `避坑`, `避坑清单`, `指南`, `复盘`, `划重点`, or `干货`. "
+            "Keep the title clear, direct Chinese between 18 and 46 characters."
         )
     elif slot_source_meta.get("source_backed"):
         title_rule = (

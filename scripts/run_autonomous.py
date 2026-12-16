@@ -1147,8 +1147,14 @@ def _monitor_worker_jobs(pipeline_run_dirs: Iterable[Path], run_dir: Path, timeo
                     (receipt or {}).get("output_sha256")
                     or record.get("output_sha256")
                     or record.get("final_text_sha256")
+                    or (terminal_payload or {}).get("output_sha256")
+                    or (terminal_payload or {}).get("final_text_sha256")
                 )
-                output_value = record.get("output_path") or (receipt or {}).get("output_path")
+                output_value = (
+                    record.get("output_path")
+                    or (receipt or {}).get("output_path")
+                    or (terminal_payload or {}).get("result_path")
+                )
                 output_file = Path(output_value) if output_value else None
                 if not expected_hash or not output_file or not output_file.is_file():
                     if record.get("record_kind") == "translation_chunk_manifest":
@@ -1164,6 +1170,15 @@ def _monitor_worker_jobs(pipeline_run_dirs: Iterable[Path], run_dir: Path, timeo
                             f"Worker artifact hash mismatch for job {job_id}: "
                             f"receipt={expected_hash}, file={actual_hash}"
                         )
+                    record["output_path"] = str(output_file.resolve())
+                    record["output_sha256"] = actual_hash
+                    if not receipt:
+                        receipt = {
+                            "artifact_state": "RESULT_PATH_CONFIRMED",
+                            "verification_source": "cli_final_text_sha256",
+                            "output_path": str(output_file.resolve()),
+                            "output_sha256": actual_hash,
+                        }
             if receipt and receipt_path:
                 receipt["remote_job_state"] = remote_state
                 receipt["reconciled_at"] = _now()

@@ -349,6 +349,7 @@ def _apply_strategy_to_slots(
             if tid in used_ids:
                 eff_score *= 0.25
             ct_slot = dict(base_slot)
+            ct_domain = ct["keywords"][0] if ct.get("keywords") else ct["name"]
             ct_slot.update({
                 "slot": idx,
                 "pillar_id": tid,
@@ -361,7 +362,16 @@ def _apply_strategy_to_slots(
                 "account_ids": ct.get("account_ids", []),
                 "generation_guidance": ct.get("generation_guidance", ""),
                 "is_custom": True,
-                "domain_tag": ct["keywords"][0] if ct.get("keywords") else ct["name"],
+                "domain_tag": ct_domain,
+                "angle_tag": "即时资讯与岗位汇总",
+                "headline_syntax": "直白资讯汇总型（严禁使用避坑/指南/划重点等误导词）",
+                "sentiment_archetype": "清晰实用型",
+                "micro_tags": {
+                    "domain": ct_domain,
+                    "angle": "即时资讯与岗位汇总",
+                    "headline_syntax": "直白资讯汇总型（严禁使用避坑/指南/划重点等误导词）",
+                    "sentiment_archetype": "清晰实用型",
+                },
             })
             candidates.append((eff_score, ct_slot))
 
