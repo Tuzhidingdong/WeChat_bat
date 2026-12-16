@@ -136,18 +136,29 @@ COLLECTION_PILLAR_IDS = {
 }
 
 
+_CUSTOM_COLLECTION_PILLAR_RE = re.compile(r"^custom:[a-z0-9_\-]+$", re.IGNORECASE)
+
+
+def _is_valid_collection_pillar_id(value: str) -> bool:
+    return value in COLLECTION_PILLAR_IDS or bool(_CUSTOM_COLLECTION_PILLAR_RE.match(value))
+
+
 def extract_collection_pillar_id(md_text: str, planned: str | None = None) -> str:
     """Read the hidden machine marker emitted by the writer or an explicit plan."""
     candidate = (planned or "").strip()
-    if candidate in COLLECTION_PILLAR_IDS:
+    if _is_valid_collection_pillar_id(candidate):
         return candidate
     match = re.search(
-        r"<!--\s*COLLECTION_PILLAR_ID:\s*([a-z_]+)\s*-->",
+        r"<!--\s*COLLECTION_PILLAR_ID:\s*([a-z0-9_:\-]+)\s*-->",
         md_text,
         flags=re.IGNORECASE,
     )
-    if match and match.group(1).strip().lower() in COLLECTION_PILLAR_IDS:
-        return match.group(1).strip().lower()
+    if match:
+        found = match.group(1).strip()
+        if found.lower() in COLLECTION_PILLAR_IDS:
+            return found.lower()
+        if _CUSTOM_COLLECTION_PILLAR_RE.match(found):
+            return found
     return "scientific_agents"
 
 
@@ -1521,6 +1532,40 @@ def _enrich_secondary_slot_with_source(
         enriched_base.pop(stale_key, None)
     enriched_base["source_backed"] = False
     enriched_base["candidate_kind"] = "taxonomy_direction"
+
+    try:
+        from scripts.job_harvester import harvest_live_job_postings, is_job_digest_slot
+    except ImportError:
+        from job_harvester import harvest_live_job_postings, is_job_digest_slot
+
+    if is_job_digest_slot(enriched_base):
+        live_jobs = harvest_live_job_postings(account_name, count=10)
+        if live_jobs:
+            today_str = datetime.now().strftime("%Y-%m-%d")
+            focus_label = "产业界研发与工程岗" if "guoke" in account_name.lower() else "学术界高校与科研岗"
+            cand = dict(enriched_base)
+            cand.update({
+                "job_postings": live_jobs,
+                "source_backed": True,
+                "candidate_kind": "job_digest",
+                "source_type": "job_harvester",
+                "source_name": f"Live Job Feeds ({focus_label})",
+                "source_title": f"职位信息即时汇总（{today_str}，{len(live_jobs)}个精选岗位）",
+                "source_url": live_jobs[0].get("url", ""),
+                "published_at": today_str,
+                "source_summary": f"实时抓取{len(live_jobs)}个国内外{focus_label}真实公开招聘信息及原始投递链接。",
+                "source_discovery_status": "JOB_POSTINGS_HARVESTED",
+                "source_match_status": "MATCHED",
+                "topic_name": f"职位信息即时汇总 · {focus_label}（{today_str}）",
+            })
+            cand["source_metadata"] = _build_slot_source_metadata(cand)
+            print(
+                f"  [JobHarvester] Slot {slot_cand.get('slot')} ({account_name}): "
+                f"harvested {len(live_jobs)} live job postings ({sum(1 for j in live_jobs if j.get('region') == '国内')} 国内, "
+                f"{sum(1 for j in live_jobs if j.get('region') != '国内')} 海外)."
+            )
+            return cand
+
     items, status = discover_secondary_source_candidates(enriched_base, account_name, rss_cache=rss_cache)
     if not items:
         enriched_base["source_discovery_status"] = status

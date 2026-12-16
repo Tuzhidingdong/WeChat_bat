@@ -320,7 +320,9 @@ def _apply_strategy_to_slots(
                 eff_score *= 0.25
             ct_slot = dict(base_slot)
             ct_slot.update({
+                "slot": idx,
                 "pillar_id": tid,
+                "collection_pillar_id": tid,
                 "pillar_name": ct["name"],
                 "topic_id": tid,
                 "topic_name": ct["name"],

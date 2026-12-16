@@ -9927,6 +9927,30 @@ def _collect_anti_reuse_titles(
 def _build_secondary_source_prompt_block(slot_info: dict | None) -> str:
     """Build grounded source context for secondary slots without fabricating missing fields."""
     info = slot_info or {}
+    job_postings = info.get("job_postings")
+    if isinstance(job_postings, list) and job_postings:
+        lines = [
+            f"\nVERIFIED LIVE JOB POSTINGS ({len(job_postings)} REAL POSITIONS — STRICT GROUNDING):",
+            "- You MUST present ALL provided positions below (1 to N) in clean, structured Chinese.",
+            "- STRICTLY FORBIDDEN from inventing fake positions, fake salaries, or altered URLs.",
+            "- For EVERY position, you MUST print the EXACT original application URL as visible plain text on its own line: `原始投递链接：<exact_url>` (do NOT hide the URL inside `[点击投递](url)` markdown links, because WeChat strips external hrefs and readers must be able to see and copy/open the raw link).",
+            "- Use top column tag `🏷️ 专栏：【职位信息即时汇总】`. Do NOT force LaTeX math formulas in this recruitment digest.",
+            "- Group or clearly label 国内 vs 海外 positions, and provide helpful Chinese summaries of each role's research/engineering focus and target candidate profile so total Chinese word count comfortably exceeds 1400 characters.",
+            "",
+        ]
+        for idx, job in enumerate(job_postings, start=1):
+            lines.append(
+                f"[Job {idx}] [{job.get('region', '海外')} | {job.get('category', '')}] "
+                f"Title: {job.get('title', '')}\n"
+                f"  Organization: {job.get('organization', '')}\n"
+                f"  Location: {job.get('location', '')}\n"
+                f"  Published/Updated: {job.get('published_at', '')}\n"
+                f"  Source: {job.get('source_name', '')}\n"
+                f"  Summary: {job.get('summary', '')}\n"
+                f"  Original Application URL: {job.get('url', '')}"
+            )
+        return "\n".join(lines) + "\n"
+
     meta = _extract_slot_source_metadata(info)
     if meta.get("source_backed"):
         lines = ["\nVERIFIED SECONDARY SOURCE GROUNDING (use ONLY actual provided facts; do NOT invent metrics, URLs, or DOIs):"]
@@ -10198,7 +10222,7 @@ CRITICAL WORD COUNT INVARIANT:
 
 Collection routing metadata (mandatory, machine-readable, not reader-visible):
 - Add exactly one HTML comment near the top: <!-- COLLECTION_PILLAR_ID: <id> -->
-- Valid ids: scientific_agents, computational_chemistry, multiscale_simulation, scientific_ml, research_data, literature_manuscript, industrial_rd.
+- Valid ids: scientific_agents, computational_chemistry, multiscale_simulation, scientific_ml, research_data, literature_manuscript, industrial_rd, or the exact `custom:...` planned collection pillar id above.
 
 Formatting Requirements:
 1. Top column tag: `🏷️ 专栏：【文献精读】` (for Slot 1) or `🏷️ 专栏：【科技要闻】`/`🏷️ 专栏：【基金指南】`/`🏷️ 专栏：【计算实战】`/`🏷️ 专栏：【前沿视野】` (for secondary slots).

@@ -1,0 +1,175 @@
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+from scripts.collections import resolve_collection
+from scripts.job_harvester import _select_balanced_jobs, is_job_digest_slot
+from scripts.run_daily_draft import extract_collection_pillar_id
+from scripts.topic_rotator import _apply_strategy_to_slots
+from scripts.worker_orchestrator import _build_secondary_source_prompt_block
+
+
+def _sample_weekly_plan(tmp_path: Path) -> Path:
+    plan = {
+        "schema_version": "1.0",
+        "updated_at": "2026-12-16T20:00:00+08:00",
+        "accounts": {
+            "research_subscription": {
+                "automatic": {"generated_at": None, "valid_until": None, "slots": {"2": [], "3": [], "4": []}},
+                "manual": {
+                    "topic_weight_multipliers": {"custom:job_digest": 3.0},
+                    "slot_weight_multipliers": {"2": {}, "3": {}, "4": {}},
+                    "excluded_topic_ids": [],
+                },
+            },
+            "guoke_lowcarbon": {
+                "automatic": {"generated_at": None, "valid_until": None, "slots": {"2": [], "3": [], "4": []}},
+                "manual": {
+                    "topic_weight_multipliers": {"custom:job_digest": 3.0},
+                    "slot_weight_multipliers": {"2": {}, "3": {}, "4": {}},
+                    "excluded_topic_ids": [],
+                },
+            },
+        },
+        "custom_topics": [
+            {
+                "topic_id": "custom:job_digest",
+                "name": "职位信息即时汇总",
+                "description": "国内外最新招聘岗位精选汇总，每期10个真实岗位及原始投递链接。",
+                "account_ids": ["research_subscription", "guoke_lowcarbon"],
+                "allowed_slots": [2, 3, 4],
+                "keywords": ["职位信息即时汇总", "科研招聘", "产业研发岗"],
+                "generation_guidance": "每期整理10个真实公开招聘岗位，成核偏学术界，国科偏产业界，附原始投递链接。",
+                "enabled": True,
+                "collections": {
+                    "research_subscription": {
+                        "collection_name": "职位信息即时汇总",
+                        "collection_url": "https://mp.weixin.qq.com/mp/appmsgalbum?__biz=MzIyMjY1ODkwMA==&action=getalbum&album_id=4829015795106005000#wechat_redirect",
+                        "album_id": "4829015795106005000",
+                        "footer_enabled": True,
+                        "native_assign_enabled": True,
+                    },
+                    "guoke_lowcarbon": {
+                        "collection_name": "职位信息即时汇总",
+                        "collection_url": "https://mp.weixin.qq.com/mp/appmsgalbum?__biz=MzY0MDI5NTA0OQ==&action=getalbum&album_id=4829017101983989765#wechat_redirect",
+                        "album_id": "4829017101983989765",
+                        "footer_enabled": True,
+                        "native_assign_enabled": True,
+                    },
+                },
+            }
+        ],
+    }
+    p = tmp_path / "weekly_topic_plan.json"
+    p.write_text(json.dumps(plan, ensure_ascii=False, indent=2), encoding="utf-8")
+    return p
+
+
+def test_custom_topic_sets_collection_pillar_id_and_wins_slot(tmp_path: Path):
+    plan_path = _sample_weekly_plan(tmp_path)
+    base_slots = [
+        {"slot": 1, "type": "header", "pillar_id": "literature_translation", "collection_pillar_id": "literature_manuscript"},
+        {"slot": 2, "type": "secondary", "pillar_id": "github_opensource", "collection_pillar_id": "scientific_agents", "ucb_score": 0.9},
+        {"slot": 3, "type": "secondary", "pillar_id": "global_tech_news", "collection_pillar_id": "industrial_rd", "ucb_score": 0.85},
+        {"slot": 4, "type": "secondary", "pillar_id": "domestic_science_news", "collection_pillar_id": "computational_chemistry", "ucb_score": 0.8},
+    ]
+    out = _apply_strategy_to_slots("research_subscription", base_slots, plan_path)
+    assert out[0]["pillar_id"] == "literature_translation"
+    custom_slots = [s for s in out[1:] if s.get("pillar_id") == "custom:job_digest"]
+    assert len(custom_slots) == 1
+    assert custom_slots[0]["collection_pillar_id"] == "custom:job_digest"
+    assert custom_slots[0]["is_custom"] is True
+    assert is_job_digest_slot(custom_slots[0]) is True
+
+
+def test_extract_collection_pillar_id_accepts_custom():
+    assert extract_collection_pillar_id("# Title", planned="custom:job_digest") == "custom:job_digest"
+    assert (
+        extract_collection_pillar_id("<!-- COLLECTION_PILLAR_ID: custom:job_digest -->\n# Title", planned=None)
+        == "custom:job_digest"
+    )
+    assert extract_collection_pillar_id("# Title", planned="invalid:foo") == "scientific_agents"
+
+
+def test_resolve_collection_for_custom_job_digest(tmp_path: Path):
+    plan_path = _sample_weekly_plan(tmp_path)
+    col_cfg = {
+        "accounts": {
+            "research_subscription": {
+                "display_name": "成核生长",
+                "biz_id": "MzIyMjY1ODkwMA==",
+                "collections": {},
+            },
+            "guoke_lowcarbon": {
+                "display_name": "国科低碳视界",
+                "biz_id": "MzY0MDI5NTA0OQ==",
+                "collections": {},
+            },
+        }
+    }
+    col_cfg_path = tmp_path / "collections.json"
+    col_cfg_path.write_text(json.dumps(col_cfg, ensure_ascii=False), encoding="utf-8")
+
+    _, _, c1 = resolve_collection("research_subscription", "custom:job_digest", config_path=col_cfg_path, strategy_plan_path=plan_path)
+    assert c1["name"] == "职位信息即时汇总"
+    assert "4829015795106005000" in c1["url"]
+
+    _, _, c2 = resolve_collection("guoke_lowcarbon", "custom:job_digest", config_path=col_cfg_path, strategy_plan_path=plan_path)
+    assert c2["name"] == "职位信息即时汇总"
+    assert "4829017101983989765" in c2["url"]
+
+
+def test_select_balanced_jobs_diversity_and_seen_rotation():
+    cands = []
+    for i in range(6):
+        cands.append({
+            "title": f"中国科学院材料所博士后招聘 {i}",
+            "organization": f"中科院研究所{i}",
+            "location": "中国",
+            "region": "国内",
+            "category": "学术界",
+            "published_at": "2026-12-16",
+            "summary": "材料、电镜、能源方向博士后",
+            "url": f"https://www.gaoxiaojob.com/announcement/detail/{100 + i}.html",
+        })
+    for i in range(8):
+        cands.append({
+            "title": f"Postdoc in Materials Chemistry {i}",
+            "organization": f"University {i // 2}",
+            "location": "Europe",
+            "region": "海外",
+            "category": "学术界",
+            "published_at": "2026-12-16",
+            "summary": "Materials science and catalysis postdoc",
+            "url": f"https://www.nature.com/naturecareers/job/{200 + i}",
+        })
+    seen = {"https://www.gaoxiaojob.com/announcement/detail/100.html"}
+    picked = _select_balanced_jobs(cands, focus="academic", count=10, seen_urls=seen, max_per_org=2)
+    assert len(picked) == 10
+    assert all(j["url"] != "https://www.gaoxiaojob.com/announcement/detail/100.html" for j in picked)
+    dom_count = sum(1 for j in picked if j["region"] == "国内")
+    assert 3 <= dom_count <= 5
+
+
+def test_worker_prompt_renders_job_postings_with_raw_urls():
+    slot_info = {
+        "job_postings": [
+            {
+                "index": 1,
+                "title": "Senior Battery Cell Engineer",
+                "organization": "Solid Power",
+                "location": "Louisville, CO",
+                "region": "海外",
+                "category": "产业界",
+                "source_name": "Solid Power Careers",
+                "published_at": "2026-12-15",
+                "summary": "Solid-state battery R&D",
+                "url": "https://boards.greenhouse.io/solidpower/jobs/12345",
+            }
+        ]
+    }
+    block = _build_secondary_source_prompt_block(slot_info)
+    assert "VERIFIED LIVE JOB POSTINGS" in block
+    assert "https://boards.greenhouse.io/solidpower/jobs/12345" in block
+    assert "原始投递链接：" in block
