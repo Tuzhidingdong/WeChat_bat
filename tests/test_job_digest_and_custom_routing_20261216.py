@@ -6,7 +6,7 @@ from pathlib import Path
 from scripts.collections import resolve_collection
 from scripts.job_harvester import _select_balanced_jobs, is_job_digest_slot
 from scripts.run_daily_draft import extract_collection_pillar_id
-from scripts.topic_rotator import _apply_strategy_to_slots
+from scripts.topic_rotator import _apply_strategy_to_slots, get_account_weights
 from scripts.worker_orchestrator import _build_secondary_source_prompt_block
 
 
@@ -197,3 +197,34 @@ def test_worker_prompt_renders_job_postings_with_raw_urls():
     assert "VERIFIED LIVE JOB POSTINGS" in block
     assert "https://boards.greenhouse.io/solidpower/jobs/12345" in block
     assert "原始投递链接：" in block
+
+
+def test_get_account_weights_prefers_live_learning_state_over_taxonomy(tmp_path: Path):
+    stale_taxonomy = {
+        "account_tag_weights": {
+            "research_subscription": {
+                "pillars": {"academic_gossip_trends": {"impressions": 1, "avg_reward": 0.9}}
+            }
+        }
+    }
+    live_state = tmp_path / "topic_learning_state.json"
+    live_state.write_text(
+        json.dumps(
+            {
+                "account_tag_weights": {
+                    "research_subscription": {
+                        "pillars": {
+                            "global_tech_news": {"impressions": 48, "avg_reward": 0.3224},
+                            "academic_gossip_trends": {"impressions": 32, "avg_reward": 0.0867},
+                        }
+                    }
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    weights = get_account_weights(stale_taxonomy, "research_subscription", learning_state_path=live_state)
+    assert weights["pillars"]["global_tech_news"]["avg_reward"] == 0.3224
+    # Fallback when learning state file does not exist
+    fallback = get_account_weights(stale_taxonomy, "research_subscription", learning_state_path=tmp_path / "missing.json")
+    assert fallback["pillars"]["academic_gossip_trends"]["avg_reward"] == 0.9

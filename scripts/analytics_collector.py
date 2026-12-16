@@ -502,6 +502,8 @@ def sync_all_accounts(lookback_days: int = 14) -> Dict[str, Any]:
                 if not pillar_id:
                     continue
                 raw_score = slot_obj.get("ucb_score")
+                if raw_score is None:
+                    raw_score = slot_obj.get("ucb_pillar_score")
                 score_val = round(float(raw_score), 4) if raw_score is not None else 0.5
                 raw_samples = slot_obj.get("sample_count")
                 sample_val = int(raw_samples) if raw_samples is not None else 0

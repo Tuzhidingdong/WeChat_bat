@@ -17,6 +17,7 @@ from typing import Dict, List, Any, Optional
 
 TAXONOMY_FILE = Path("config/topics_taxonomy.json")
 ANALYTICS_DIR = Path("data/analytics")
+LEARNING_STATE_FILE = ANALYTICS_DIR / "topic_learning_state.json"
 EDITORIAL_DIR = Path("data/editorial")
 
 COLLECTION_PILLAR_MAP = {
@@ -42,7 +43,31 @@ def load_taxonomy() -> dict:
     return json.loads(TAXONOMY_FILE.read_text(encoding="utf-8"))
 
 
-def get_account_weights(taxonomy: dict, account_key: str) -> dict:
+def load_learning_state(state_path: Path | None = None) -> dict:
+    """Fail-open loader for live weekly UCB weights in data/analytics/topic_learning_state.json."""
+    path = state_path or LEARNING_STATE_FILE
+    if not path.is_file():
+        return {}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def get_account_weights(
+    taxonomy: dict,
+    account_key: str,
+    learning_state_path: Path | None = None,
+) -> dict:
+    state = load_learning_state(learning_state_path)
+    if state:
+        state_acc = (state.get("account_tag_weights") or {}).get(account_key)
+        if isinstance(state_acc, dict) and state_acc:
+            return state_acc
+        state_global = state.get("tag_weights")
+        if isinstance(state_global, dict) and state_global:
+            return state_global
     acc_weights = taxonomy.get("account_tag_weights", {}).get(account_key)
     if acc_weights:
         return acc_weights
@@ -225,8 +250,10 @@ def generate_daily_editorial_plan(
                 "headline_syntax": s_syntax,
                 "sentiment_archetype": s_sentiment,
             },
+            "ucb_score": round(p_score, 4),
             "ucb_pillar_score": round(p_score, 4),
             "ucb_domain_score": round(d_score, 4),
+            "sample_count": int(((weights.get("pillars") or {}).get(pillar["id"]) or {}).get("impressions", 0)),
             "target_word_count": 1350,
             "cover_ratio": "1:1",
             "has_math_cards": pillar["id"] in ["github_opensource", "domestic_science_news"],
@@ -299,7 +326,10 @@ def _apply_strategy_to_slots(
             tid = str(cand.get("pillar_id") or "")
             if tid in excluded:
                 continue
-            score = float(cand.get("ucb_score", 0.5))
+            raw_cand_score = cand.get("ucb_score")
+            if raw_cand_score is None:
+                raw_cand_score = cand.get("ucb_pillar_score", 0.5)
+            score = float(raw_cand_score)
             if auto_valid:
                 for auto_item in auto_slots.get(s_key, []):
                     if auto_item.get("topic_id") == tid:
