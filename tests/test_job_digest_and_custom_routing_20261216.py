@@ -81,6 +81,30 @@ def test_custom_topic_sets_collection_pillar_id_and_wins_slot(tmp_path: Path):
     assert custom_slots[0]["collection_pillar_id"] == "custom:job_digest"
     assert custom_slots[0]["is_custom"] is True
     assert is_job_digest_slot(custom_slots[0]) is True
+    # All 3 secondary slots must be distinct topics and have sequential slot numbers 2, 3, 4
+    sec_ids = [s["pillar_id"] for s in out[1:]]
+    assert len(set(sec_ids)) == 3
+    assert [s["slot"] for s in out[1:]] == [2, 3, 4]
+
+
+def test_high_weight_custom_topic_never_duplicates_across_slots(tmp_path: Path):
+    plan_path = _sample_weekly_plan(tmp_path)
+    data = json.loads(plan_path.read_text(encoding="utf-8"))
+    data["accounts"]["research_subscription"]["manual"]["topic_weight_multipliers"]["custom:job_digest"] = 5.0
+    plan_path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+
+    # Simulate real generate_daily_editorial_plan slots (no ucb_score key, defaults to 0.5)
+    base_slots = [
+        {"slot": 1, "type": "header", "pillar_id": "literature_translation", "collection_pillar_id": "literature_manuscript"},
+        {"slot": 2, "type": "secondary", "pillar_id": "github_opensource", "collection_pillar_id": "scientific_agents"},
+        {"slot": 3, "type": "secondary", "pillar_id": "global_tech_news", "collection_pillar_id": "industrial_rd"},
+        {"slot": 4, "type": "secondary", "pillar_id": "domestic_science_news", "collection_pillar_id": "computational_chemistry"},
+    ]
+    out = _apply_strategy_to_slots("research_subscription", base_slots, plan_path)
+    sec_ids = [s["pillar_id"] for s in out[1:]]
+    assert sec_ids.count("custom:job_digest") == 1
+    assert len(set(sec_ids)) == 3
+    assert [s["slot"] for s in out[1:]] == [2, 3, 4]
 
 
 def test_extract_collection_pillar_id_accepts_custom():

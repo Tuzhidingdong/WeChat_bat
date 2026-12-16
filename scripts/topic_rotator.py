@@ -339,10 +339,18 @@ def _apply_strategy_to_slots(
             updated_secondary.append(base_slot)
             continue
 
-        candidates.sort(key=lambda x: x[0], reverse=True)
-        chosen = candidates[0][1]
+        # Never repeat the same topic/pillar across Slots 2-4 on the same day
+        # when unused candidates are available (even if a manual multiplier is high).
+        unused_candidates = [
+            item for item in candidates
+            if str(item[1].get("pillar_id") or "") not in used_ids
+        ]
+        pool = unused_candidates if unused_candidates else candidates
+        pool.sort(key=lambda x: x[0], reverse=True)
+        chosen = pool[0][1]
+        chosen["slot"] = idx
         chosen["strategy_applied"] = True
-        chosen["strategy_score"] = round(candidates[0][0], 4)
+        chosen["strategy_score"] = round(pool[0][0], 4)
         used_ids.add(str(chosen.get("pillar_id") or ""))
         updated_secondary.append(chosen)
 
