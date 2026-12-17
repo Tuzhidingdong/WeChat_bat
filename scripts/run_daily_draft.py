@@ -442,7 +442,11 @@ def _run_daily_pipeline_impl(
                     ) from exc
             for s_idx in sorted(s for s in conflicting_slots if s in (2, 3, 4)):
                 replacement = _select_candidate_for_slot(
-                    s_idx, account_name, excluded_topics_res, run_id=run_store.run_id
+                    s_idx,
+                    account_name,
+                    excluded_topics_res,
+                    batch_candidates=[b for i_b, b in enumerate(working_bundle) if i_b != s_idx - 1],
+                    run_id=run_store.run_id,
                 )
                 working_bundle[s_idx - 1] = replacement
                 if replacement.get("topic_name"):
@@ -543,7 +547,7 @@ def _run_daily_pipeline_impl(
                             s_idx,
                             account_name,
                             used_topics_up,
-                            batch_candidates=bundle_plan[: s_idx - 1],
+                            batch_candidates=[b for i_b, b in enumerate(bundle_plan) if i_b != s_idx - 1],
                             rss_cache=rss_cache,
                             run_id=run_store.run_id,
                         )
@@ -949,6 +953,21 @@ def _run_daily_pipeline_impl(
     titles = [article["title"] for article in articles_data]
     result.setdefault("titles", titles)
     _write_run_json(delivery_result_path, result)
+
+    # Record job digest URLs only after the draft is actually saved so rejected/failed runs never burn fresh postings.
+    if result.get("appmsgid"):
+        try:
+            from scripts.job_harvester import record_seen_job_urls
+        except ImportError:
+            from job_harvester import record_seen_job_urls
+        saved_job_urls: list[str] = []
+        for slot_item in (bundle_plan or []):
+            if isinstance(slot_item, dict):
+                for jp in (slot_item.get("job_postings") or []):
+                    if isinstance(jp, dict) and jp.get("url"):
+                        saved_job_urls.append(str(jp["url"]))
+        if saved_job_urls:
+            record_seen_job_urls(account_name, saved_job_urls)
 
     readback = result.get("draft_readback_verification") or result.get("api_readback_verification") or {}
     summary = {
@@ -1539,7 +1558,16 @@ def _enrich_secondary_slot_with_source(
         from job_harvester import harvest_live_job_postings, is_job_digest_slot
 
     if is_job_digest_slot(enriched_base):
-        live_jobs = harvest_live_job_postings(account_name, count=10)
+        cache_key = f"__job_digest__:{account_name}"
+        cached_jobs = rss_cache.get(cache_key) if isinstance(rss_cache, dict) else None
+        if cached_jobs is not None:
+            live_jobs = [dict(j) for j in cached_jobs]
+            from_cache = True
+        else:
+            live_jobs = harvest_live_job_postings(account_name, count=10, record_seen=False)
+            if isinstance(rss_cache, dict):
+                rss_cache[cache_key] = [dict(j) for j in live_jobs]
+            from_cache = False
         if live_jobs:
             today_str = datetime.now().strftime("%Y-%m-%d")
             focus_label = "产业界研发与工程岗" if "guoke" in account_name.lower() else "学术界高校与科研岗"
@@ -1550,7 +1578,7 @@ def _enrich_secondary_slot_with_source(
                 "candidate_kind": "job_digest",
                 "source_type": "job_harvester",
                 "source_name": f"Live Job Feeds ({focus_label})",
-                "source_title": f"职位信息即时汇总（{today_str}，{len(live_jobs)}个精选岗位）",
+                "source_title": f"职位信息即时汇总 · {focus_label}（{today_str}，{len(live_jobs)}个精选岗位）",
                 "source_url": live_jobs[0].get("url", ""),
                 "published_at": today_str,
                 "source_summary": f"实时抓取{len(live_jobs)}个国内外{focus_label}真实公开招聘信息及原始投递链接。",
@@ -1559,11 +1587,12 @@ def _enrich_secondary_slot_with_source(
                 "topic_name": f"职位信息即时汇总 · {focus_label}（{today_str}）",
             })
             cand["source_metadata"] = _build_slot_source_metadata(cand)
-            print(
-                f"  [JobHarvester] Slot {slot_cand.get('slot')} ({account_name}): "
-                f"harvested {len(live_jobs)} live job postings ({sum(1 for j in live_jobs if j.get('region') == '国内')} 国内, "
-                f"{sum(1 for j in live_jobs if j.get('region') != '国内')} 海外)."
-            )
+            if not from_cache:
+                print(
+                    f"  [JobHarvester] Slot {slot_cand.get('slot')} ({account_name}): "
+                    f"harvested {len(live_jobs)} live job postings ({sum(1 for j in live_jobs if j.get('region') == '国内')} 国内, "
+                    f"{sum(1 for j in live_jobs if j.get('region') != '国内')} 海外)."
+                )
             return cand
 
     items, status = discover_secondary_source_candidates(enriched_base, account_name, rss_cache=rss_cache)
@@ -1647,6 +1676,14 @@ def _select_candidate_for_slot(
     import hashlib
     seen_batch_sigs: set[str] = set()
     reject_counts: dict[str, int] = {}
+    used_pillars = {
+        str(b.get("pillar_id") or "").strip()
+        for b in (batch_candidates or [])
+        if isinstance(b, dict) and b.get("pillar_id")
+    }
+    fallback_same_pillar: dict | None = None
+    if rss_cache is None:
+        rss_cache = {}
     if slot_entry is not None:
         slot_entry["recovery_state"] = "CANDIDATES_REFRESHED"
         slot_entry.setdefault("candidate_history", [])
@@ -1773,6 +1810,13 @@ def _select_candidate_for_slot(
                     })
                 continue
 
+            cand_pillar = str(validated.get("pillar_id") or "").strip()
+            if target_slot in (2, 3, 4) and cand_pillar and cand_pillar in used_pillars:
+                if cand_pillar != "custom:job_digest" and fallback_same_pillar is None:
+                    fallback_same_pillar = validated
+                reject_counts["SAME_PILLAR_DEFERRED"] = reject_counts.get("SAME_PILLAR_DEFERRED", 0) + 1
+                continue
+
             reject_counts["ACCEPTED"] = reject_counts.get("ACCEPTED", 0) + 1
             if slot_entry is not None:
                 slot_entry["recovery_state"] = "CANDIDATE_VALIDATED"
@@ -1788,6 +1832,15 @@ def _select_candidate_for_slot(
                 f"accepted=1, rejects={reject_counts}"
             )
             return validated
+
+    if fallback_same_pillar is not None:
+        if slot_entry is not None:
+            slot_entry["recovery_state"] = "CANDIDATE_VALIDATED"
+        print(
+            f"  [Candidate Pool Stats] Slot {target_slot} (same-pillar fallback): "
+            f"accepted=1, pillar={fallback_same_pillar.get('pillar_id')}, rejects={reject_counts}"
+        )
+        return fallback_same_pillar
 
     # Full-taxonomy enumeration fallback: rank_offset only rotates top-3 pillars;
     # scan all pillars and account domain_tags before declaring NO_UNIQUE_CONTENT.

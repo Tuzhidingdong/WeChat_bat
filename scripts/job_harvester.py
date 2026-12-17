@@ -70,51 +70,49 @@ _INDUSTRY_RND_KEYWORDS = (
 )
 
 _ACADEMIC_RSS_SOURCES: list[dict[str, str]] = [
-    {
-        "id": "nature_materials",
-        "name": "Nature Careers (Materials)",
-        "url": "https://www.nature.com/naturecareers/jobsrss/?Keywords=materials",
-        "category": "学术界",
-    },
-    {
-        "id": "nature_chemistry",
-        "name": "Nature Careers (Chemistry)",
-        "url": "https://www.nature.com/naturecareers/jobsrss/?Keywords=chemistry",
-        "category": "学术界",
-    },
-    {
-        "id": "nature_energy",
-        "name": "Nature Careers (Energy)",
-        "url": "https://www.nature.com/naturecareers/jobsrss/?Keywords=energy",
-        "category": "学术界",
-    },
-    {
-        "id": "science_chemistry",
-        "name": "Science Careers (Chemistry)",
-        "url": "https://jobs.sciencecareers.org/jobsrss/?Keywords=chemistry",
-        "category": "学术界",
-    },
-    {
-        "id": "physicstoday",
-        "name": "Physics Today Jobs",
-        "url": "https://jobs.physicstoday.org/jobsrss/",
-        "category": "学术界",
-    },
+    # Nature Careers (global top-tier academia & research)
+    {"id": "nature_materials", "name": "Nature Careers (Materials)", "url": "https://www.nature.com/naturecareers/jobsrss/?Keywords=materials", "category": "学术界"},
+    {"id": "nature_chemistry", "name": "Nature Careers (Chemistry)", "url": "https://www.nature.com/naturecareers/jobsrss/?Keywords=chemistry", "category": "学术界"},
+    {"id": "nature_physics", "name": "Nature Careers (Physics)", "url": "https://www.nature.com/naturecareers/jobsrss/?Keywords=physics", "category": "学术界"},
+    {"id": "nature_energy", "name": "Nature Careers (Energy)", "url": "https://www.nature.com/naturecareers/jobsrss/?Keywords=energy", "category": "学术界"},
+    {"id": "nature_engineering", "name": "Nature Careers (Engineering)", "url": "https://www.nature.com/naturecareers/jobsrss/?Keywords=engineering", "category": "学术界"},
+    {"id": "nature_postdoc", "name": "Nature Careers (Postdoc)", "url": "https://www.nature.com/naturecareers/jobsrss/?Keywords=postdoctoral", "category": "学术界"},
+    {"id": "nature_comp", "name": "Nature Careers (Computational)", "url": "https://www.nature.com/naturecareers/jobsrss/?Keywords=computational", "category": "学术界"},
+    {"id": "nature_nano", "name": "Nature Careers (Nanotech)", "url": "https://www.nature.com/naturecareers/jobsrss/?Keywords=nanotechnology", "category": "学术界"},
+    {"id": "nature_catalysis", "name": "Nature Careers (Catalysis)", "url": "https://www.nature.com/naturecareers/jobsrss/?Keywords=catalysis", "category": "学术界"},
+    {"id": "nature_semicond", "name": "Nature Careers (Semiconductor)", "url": "https://www.nature.com/naturecareers/jobsrss/?Keywords=semiconductor", "category": "学术界"},
+    # Science Careers (AAAS)
+    {"id": "science_chemistry", "name": "Science Careers (Chemistry)", "url": "https://jobs.sciencecareers.org/jobsrss/?Keywords=chemistry", "category": "学术界"},
+    {"id": "science_materials", "name": "Science Careers (Materials)", "url": "https://jobs.sciencecareers.org/jobsrss/?Keywords=materials", "category": "学术界"},
+    {"id": "science_physics", "name": "Science Careers (Physics)", "url": "https://jobs.sciencecareers.org/jobsrss/?Keywords=physics", "category": "学术界"},
+    {"id": "science_engineering", "name": "Science Careers (Engineering)", "url": "https://jobs.sciencecareers.org/jobsrss/?Keywords=engineering", "category": "学术界"},
+    {"id": "science_postdoc", "name": "Science Careers (Postdoc)", "url": "https://jobs.sciencecareers.org/jobsrss/?Keywords=postdoc", "category": "学术界"},
+    # Times Higher Education UniJobs (UK/Europe/Asia/Global universities)
+    {"id": "the_materials", "name": "THE UniJobs (Materials)", "url": "https://www.timeshighereducation.com/unijobs/jobsrss/?Keywords=materials", "category": "学术界"},
+    {"id": "the_chemistry", "name": "THE UniJobs (Chemistry)", "url": "https://www.timeshighereducation.com/unijobs/jobsrss/?Keywords=chemistry", "category": "学术界"},
+    {"id": "the_physics", "name": "THE UniJobs (Physics)", "url": "https://www.timeshighereducation.com/unijobs/jobsrss/?Keywords=physics", "category": "学术界"},
+    {"id": "the_engineering", "name": "THE UniJobs (Engineering)", "url": "https://www.timeshighereducation.com/unijobs/jobsrss/?Keywords=engineering", "category": "学术界"},
+    # Chronicle of Higher Education (North America faculty & research)
+    {"id": "chronicle_chem", "name": "Chronicle Jobs (Chemistry)", "url": "https://jobs.chronicle.com/jobsrss/?Keywords=chemistry", "category": "学术界"},
+    {"id": "chronicle_phys", "name": "Chronicle Jobs (Physics)", "url": "https://jobs.chronicle.com/jobsrss/?Keywords=physics", "category": "学术界"},
+    {"id": "chronicle_mat", "name": "Chronicle Jobs (Materials)", "url": "https://jobs.chronicle.com/jobsrss/?Keywords=materials", "category": "学术界"},
+    # Physics Today (AIP), Physics World (IOP), Chemistry World (RSC)
+    {"id": "physicstoday", "name": "Physics Today Jobs", "url": "https://jobs.physicstoday.org/jobsrss/", "category": "学术界"},
+    {"id": "physicsworld", "name": "Physics World Jobs (IOP)", "url": "https://www.physicsworldjobs.com/jobsrss/", "category": "学术界"},
+    {"id": "physicsworld_mat", "name": "Physics World Jobs (Materials)", "url": "https://www.physicsworldjobs.com/jobsrss/?Keywords=materials", "category": "学术界"},
+    {"id": "physicsworld_q", "name": "Physics World Jobs (Quantum)", "url": "https://www.physicsworldjobs.com/jobsrss/?Keywords=quantum", "category": "学术界"},
+    {"id": "chemworld", "name": "Chemistry World Jobs (RSC)", "url": "https://jobs.chemistryworld.com/jobsrss/", "category": "学术界"},
 ]
 
 _INDUSTRY_RSS_SOURCES: list[dict[str, str]] = [
-    {
-        "id": "science_industry",
-        "name": "Science Careers (Industry)",
-        "url": "https://jobs.sciencecareers.org/jobsrss/?Keywords=industry",
-        "category": "产业界",
-    },
-    {
-        "id": "nature_energy_ind",
-        "name": "Nature Careers (Energy & R&D)",
-        "url": "https://www.nature.com/naturecareers/jobsrss/?Keywords=energy",
-        "category": "产业界",
-    },
+    {"id": "science_industry", "name": "Science Careers (Industry)", "url": "https://jobs.sciencecareers.org/jobsrss/?Keywords=industry", "category": "产业界"},
+    {"id": "science_energy_ind", "name": "Science Careers (Energy)", "url": "https://jobs.sciencecareers.org/jobsrss/?Keywords=energy", "category": "产业界"},
+    {"id": "science_battery_ind", "name": "Science Careers (Battery)", "url": "https://jobs.sciencecareers.org/jobsrss/?Keywords=battery", "category": "产业界"},
+    {"id": "nature_energy_ind", "name": "Nature Careers (Energy & R&D)", "url": "https://www.nature.com/naturecareers/jobsrss/?Keywords=energy", "category": "产业界"},
+    {"id": "nature_battery_ind", "name": "Nature Careers (Battery)", "url": "https://www.nature.com/naturecareers/jobsrss/?Keywords=battery", "category": "产业界"},
+    {"id": "chemworld_mat_ind", "name": "Chemistry World Jobs (Materials)", "url": "https://jobs.chemistryworld.com/jobsrss/?Keywords=materials", "category": "产业界"},
+    {"id": "physicsworld_energy_ind", "name": "Physics World Jobs (Energy)", "url": "https://www.physicsworldjobs.com/jobsrss/?Keywords=energy", "category": "产业界"},
+    {"id": "the_energy_ind", "name": "THE UniJobs (Energy)", "url": "https://www.timeshighereducation.com/unijobs/jobsrss/?Keywords=energy", "category": "产业界"},
 ]
 
 _INDUSTRY_GREENHOUSE_BOARDS: list[dict[str, str]] = [
@@ -124,6 +122,12 @@ _INDUSTRY_GREENHOUSE_BOARDS: list[dict[str, str]] = [
     {"slug": "rondoenergy", "org": "Rondo Energy", "focus": "零碳工业热储能"},
     {"slug": "isomorphiclabs", "org": "Isomorphic Labs", "focus": "AI for Science 分子设计"},
     {"slug": "lucidmotors", "org": "Lucid Motors", "focus": "新能源汽车与动力电池"},
+    {"slug": "sesai", "org": "SES AI", "focus": "锂金属电池与AI材料研发"},
+    {"slug": "group14", "org": "Group14 Technologies", "focus": "硅碳复合材料电池负极"},
+    {"slug": "kairospower", "org": "Kairos Power", "focus": "氟盐冷却高温先进核能"},
+    {"slug": "oklo", "org": "Oklo", "focus": "先进模块化清洁核电"},
+    {"slug": "aircompany", "org": "Air Company", "focus": "CO2捕集转化可持续航空燃料"},
+    {"slug": "psiquantum", "org": "PsiQuantum", "focus": "光量子计算与半导体芯片"},
 ]
 
 _INDUSTRY_LEVER_BOARDS: list[dict[str, str]] = [
@@ -134,17 +138,23 @@ _INDUSTRY_LEVER_BOARDS: list[dict[str, str]] = [
 _INDUSTRY_ASHBY_BOARDS: list[dict[str, str]] = [
     {"slug": "twelve", "org": "Twelve", "focus": "CO2电催化还原与可持续燃料"},
     {"slug": "formenergy", "org": "Form Energy", "focus": "铁-空气长时储能系统"},
+    {"slug": "periodic-labs", "org": "Periodic Labs", "focus": "AI驱动材料与物理科学研究"},
 ]
 
 _GAOXIAOJOB_COLUMNS: dict[str, list[dict[str, str]]] = {
     "academic": [
+        {"col": "240", "name": "高校人才网·高校教学科研人才", "url": "https://www.gaoxiaojob.com/column/240.html"},
+        {"col": "241", "name": "高校人才网·高校实验与助理岗", "url": "https://www.gaoxiaojob.com/column/241.html"},
         {"col": "247", "name": "高校人才网·中科院系统", "url": "https://www.gaoxiaojob.com/column/247.html"},
         {"col": "249", "name": "高校人才网·自然与应用科研机构", "url": "https://www.gaoxiaojob.com/column/249.html"},
     ],
     "industry": [
+        {"col": "250", "name": "高校人才网·企业研发机构", "url": "https://www.gaoxiaojob.com/column/250.html"},
+        {"col": "259", "name": "高校人才网·知名企业研发/技术岗", "url": "https://www.gaoxiaojob.com/column/259.html"},
+        {"col": "262", "name": "高校人才网·创新型科技企业", "url": "https://www.gaoxiaojob.com/column/262.html"},
+        {"col": "260", "name": "高校人才网·国有科技与产业企业", "url": "https://www.gaoxiaojob.com/column/260.html"},
         {"col": "247", "name": "高校人才网·中科院院所/工程岗", "url": "https://www.gaoxiaojob.com/column/247.html"},
         {"col": "249", "name": "高校人才网·应用研究院/工程岗", "url": "https://www.gaoxiaojob.com/column/249.html"},
-        {"col": "260", "name": "高校人才网·国有科技与产业企业", "url": "https://www.gaoxiaojob.com/column/260.html"},
     ],
 }
 
@@ -439,6 +449,18 @@ def _save_seen_urls(seen_path: Path, account_key: str, urls: list[str]) -> None:
         pass
 
 
+def record_seen_job_urls(
+    account_key: str,
+    urls: list[str],
+    *,
+    seen_path: Path = DEFAULT_SEEN_PATH,
+) -> None:
+    """Persist canonicalized job URLs after a draft is actually accepted/saved."""
+    cleaned = [_clean_job_url(u) for u in urls if isinstance(u, str) and u.strip()]
+    if cleaned:
+        _save_seen_urls(seen_path, account_key, cleaned)
+
+
 def _select_balanced_jobs(
     candidates: list[dict[str, Any]],
     *,
@@ -448,17 +470,19 @@ def _select_balanced_jobs(
     max_per_org: int = 2,
 ) -> list[dict[str, Any]]:
     seen_urls = seen_urls or set()
-    # Deduplicate by canonical URL
+    # Deduplicate by canonical URL (strip tracking params before seen_urls check)
+    norm_seen = {_clean_job_url(u) for u in seen_urls if u}
     deduped: list[dict[str, Any]] = []
     url_seen: set[str] = set()
     for job in candidates:
-        u = str(job.get("url") or "").strip()
+        u = _clean_job_url(str(job.get("url") or "").strip())
         if not u or u in url_seen:
             continue
         url_seen.add(u)
         j = dict(job)
+        j["url"] = u
         j["_score"] = _score_job_relevance(j, focus)
-        j["_fresh"] = 0 if u in seen_urls else 1
+        j["_fresh"] = 0 if u in norm_seen else 1
         deduped.append(j)
 
     # Sort: unseen first, then relevance score desc, then published_at desc
@@ -549,7 +573,7 @@ def harvest_live_job_postings(
             tasks.append((_fetch_gaoxiaojob_column, (col, "产业界", timeout)))
 
     raw_jobs: list[dict[str, Any]] = []
-    with ThreadPoolExecutor(max_workers=8) as pool:
+    with ThreadPoolExecutor(max_workers=14) as pool:
         futures = [pool.submit(fn, *args) for fn, args in tasks]
         for fut in as_completed(futures):
             try:

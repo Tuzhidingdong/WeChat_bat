@@ -267,3 +267,121 @@ def test_record_model_attempt_tolerates_string_started_at(tmp_path: Path):
         {"name": "Test Model"},
         {},
     )
+
+
+def test_job_digest_allows_cross_day_and_blocks_same_day_and_cross_slot():
+    from scripts.dedup_checker import (
+        check_candidate_reservation_conflict,
+        check_duplicate,
+        check_upstream_candidate_duplicate,
+    )
+
+    yesterday_record = {
+        "appmsgid": "100001550",
+        "account": "research_subscription",
+        "date": "2026-12-17",
+        "pillar_id": "custom:job_digest",
+        "title": "【职位速递】2026年12月17日学术界高校与科研岗10个热招岗位汇总（附投递链接）",
+        "source_title": "职位信息即时汇总 · 学术界高校与科研岗（2026-12-17，10个精选岗位）",
+        "source_url": "https://www.nature.com/naturecareers/job/101",
+    }
+    today_cand = {
+        "slot": 2,
+        "pillar_id": "custom:job_digest",
+        "collection_pillar_id": "custom:job_digest",
+        "candidate_kind": "job_digest",
+        "source_type": "job_harvester",
+        "published_at": "2026-12-18",
+        "source_title": "职位信息即时汇总 · 学术界高校与科研岗（2026-12-18，10个精选岗位）",
+        "topic_name": "职位信息即时汇总 · 学术界高校与科研岗（2026-12-18）",
+        "source_url": "https://www.nature.com/naturecareers/job/101",
+    }
+
+    # 1. Cross-day MUST pass upstream & post-writer dedup
+    is_dup, reason, details = check_upstream_candidate_duplicate(
+        today_cand, "research_subscription", check_reservations=False, records_override=[yesterday_record]
+    )
+    assert not is_dup, f"Cross-day job digest should pass: {reason} {details}"
+    assert details["match_type"] == "RECURRING_JOB_DIGEST"
+
+    is_dup_post, reason_post = check_duplicate(today_cand, "research_subscription", records_override=[yesterday_record])
+    assert not is_dup_post, f"Cross-day job digest should pass check_duplicate: {reason_post}"
+
+    # 2. Same-day same-account MUST be blocked
+    same_day_record = dict(yesterday_record, date="2026-12-18", source_title=today_cand["source_title"])
+    is_dup_same, _, details_same = check_upstream_candidate_duplicate(
+        today_cand, "research_subscription", check_reservations=False, records_override=[same_day_record]
+    )
+    assert is_dup_same and details_same["match_type"] == "SAME_DAY_JOB_DIGEST"
+
+    # 3. Same-day cross-account MUST pass (both accounts have their own job digest)
+    is_dup_other, _, _ = check_upstream_candidate_duplicate(
+        today_cand, "guoke_lowcarbon", check_reservations=False, records_override=[same_day_record]
+    )
+    assert not is_dup_other
+
+    res_conflict, _, _ = check_candidate_reservation_conflict(
+        today_cand,
+        "guoke_lowcarbon",
+        run_id="run-guoke",
+        reservations_override=[{
+            "account_key": "research_subscription",
+            "run_id": "run-research",
+            "slot": 2,
+            "canonical_url": today_cand["source_url"],
+            "source_title": today_cand["source_title"],
+            "normalized_title": "职位信息即时汇总",
+            "expires_at": 9999999999,
+        }],
+    )
+    assert not res_conflict
+
+    # 4. Same-bundle cross-slot MUST still be blocked
+    is_dup_slot, _, _ = check_upstream_candidate_duplicate(
+        today_cand,
+        "research_subscription",
+        batch_candidates=[today_cand],
+        check_reservations=False,
+        records_override=[],
+    )
+    assert is_dup_slot
+
+
+def test_select_balanced_jobs_normalizes_tracking_params_in_seen_check():
+    cands = [
+        {
+            "title": "Postdoc A",
+            "organization": "Uni A",
+            "region": "海外",
+            "url": "https://www.nature.com/naturecareers/job/999?utm_source=rss&TrackID=12",
+            "summary": "materials chemistry postdoc",
+        },
+        {
+            "title": "Postdoc B",
+            "organization": "Uni B",
+            "region": "海外",
+            "url": "https://www.nature.com/naturecareers/job/1000",
+            "summary": "materials chemistry postdoc",
+        },
+    ]
+    seen = {"https://www.nature.com/naturecareers/job/999"}
+    picked = _select_balanced_jobs(cands, focus="academic", count=1, seen_urls=seen)
+    assert len(picked) == 1
+    assert picked[0]["url"] == "https://www.nature.com/naturecareers/job/1000"
+
+
+def test_job_harvester_expanded_source_counts():
+    from scripts.job_harvester import (
+        _ACADEMIC_RSS_SOURCES,
+        _GAOXIAOJOB_COLUMNS,
+        _INDUSTRY_ASHBY_BOARDS,
+        _INDUSTRY_GREENHOUSE_BOARDS,
+        _INDUSTRY_LEVER_BOARDS,
+        _INDUSTRY_RSS_SOURCES,
+    )
+
+    assert len(_ACADEMIC_RSS_SOURCES) >= 20
+    assert len(_INDUSTRY_RSS_SOURCES) >= 6
+    assert len(_INDUSTRY_GREENHOUSE_BOARDS) + len(_INDUSTRY_LEVER_BOARDS) + len(_INDUSTRY_ASHBY_BOARDS) >= 15
+    assert len(_GAOXIAOJOB_COLUMNS["academic"]) >= 4
+    assert len(_GAOXIAOJOB_COLUMNS["industry"]) >= 5

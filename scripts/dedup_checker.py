@@ -420,6 +420,48 @@ def _prune_stale_reservations(entries: list[dict], now_ts: float | None = None) 
     return [item for item in entries if _is_reservation_active(item, now_ts=now)]
 
 
+_JOB_DIGEST_DATE_ISO_RE = re.compile(r"(20\d{2})[-/](\d{1,2})[-/](\d{1,2})")
+_JOB_DIGEST_DATE_CN_RE = re.compile(r"(20\d{2})年(\d{1,2})月(\d{1,2})日")
+
+
+def is_recurring_job_digest(item: dict | None) -> bool:
+    """Return True if a candidate/article/ledger record represents the recurring daily job digest."""
+    if not isinstance(item, dict):
+        return False
+    if str(item.get("candidate_kind") or "").strip().lower() == "job_digest":
+        return True
+    if str(item.get("source_type") or "").strip().lower() == "job_harvester":
+        return True
+    for k in ("pillar_id", "collection_pillar_id", "topic_id"):
+        v = str(item.get(k) or "").strip().lower()
+        if v == "custom:job_digest" or v.startswith("custom:job_"):
+            return True
+    hay = " ".join(
+        str(item.get(k) or "")
+        for k in ("source_title", "topic_name", "title", "pillar_name")
+    )
+    return "职位信息即时汇总" in hay or "职位速递" in hay
+
+
+def _extract_item_calendar_date(item: dict | None, *, default_today: bool = False) -> str:
+    """Extract YYYY-MM-DD calendar date from metadata fields or title text."""
+    if isinstance(item, dict):
+        for k in ("date", "published_at", "saved_at", "created_at", "recorded_at"):
+            val = str(item.get(k) or "").strip()
+            if len(val) >= 10:
+                m = _JOB_DIGEST_DATE_ISO_RE.search(val)
+                if m:
+                    return f"{m.group(1)}-{int(m.group(2)):02d}-{int(m.group(3)):02d}"
+        for k in ("source_title", "topic_name", "title"):
+            val = str(item.get(k) or "")
+            m = _JOB_DIGEST_DATE_ISO_RE.search(val) or _JOB_DIGEST_DATE_CN_RE.search(val)
+            if m:
+                return f"{m.group(1)}-{int(m.group(2)):02d}-{int(m.group(3)):02d}"
+    if default_today:
+        return datetime.now().strftime("%Y-%m-%d")
+    return ""
+
+
 def _extract_candidate_identity(candidate: dict) -> dict:
     source_title = str(candidate.get("source_title") or "").strip()
     topic_name = str(candidate.get("topic_name") or candidate.get("title") or "").strip()
@@ -521,9 +563,9 @@ def check_candidate_reservation_conflict(
     reservations_override: list[dict] | None = None,
 ) -> tuple[bool, str, dict]:
     """Check whether a candidate collides with another active pipeline run's reservation."""
-    del account_name  # Reservations protect global cross-account exclusivity; only own run_id reuses.
     if not isinstance(candidate, dict):
         return False, "PASS", {}
+    cand_is_job_digest = is_recurring_job_digest(candidate)
     cand_id = _extract_candidate_identity(candidate)
     if reservations_override is not None:
         entries = _prune_stale_reservations(list(reservations_override))
@@ -539,6 +581,8 @@ def check_candidate_reservation_conflict(
             # Own run recovery reuses its own reservation (unless explicitly ignoring another slot check).
             if ignore_slot is None or str(e_slot) == str(ignore_slot):
                 continue
+            continue
+        if cand_is_job_digest and account_name and str(entry.get("account_key") or "") != str(account_name):
             continue
         is_conflict, reason, details = _candidate_vs_reservation(cand_id, entry)
         if is_conflict:
@@ -591,8 +635,11 @@ def reserve_bundle_candidates(
 
             # 2) Active cross-account/cross-run reservation check
             cand_id = _extract_candidate_identity(cand)
+            cand_is_job_digest = is_recurring_job_digest(cand)
             res_hit = False
             for entry in other_entries:
+                if cand_is_job_digest and str(entry.get("account_key") or "") != str(account_name):
+                    continue
                 hit, r_reason, r_details = _candidate_vs_reservation(cand_id, entry)
                 if hit:
                     conflicts.append({"slot": slot, "reason": r_reason, **(r_details or {})})
@@ -889,6 +936,9 @@ def check_duplicate(
     cand_hash = sig["content_hash"]
     cand_body_hash = sig["body_sha256"]
 
+    cand_is_job_digest = is_recurring_job_digest(article)
+    cand_date = _extract_item_calendar_date(article, default_today=True) if cand_is_job_digest else ""
+
     for r in records:
         if ignore_appmsgid and str(r.get("appmsgid")) == str(ignore_appmsgid):
             continue
@@ -909,6 +959,19 @@ def check_duplicate(
         r_date = r.get("date", "unknown")
         r_acc = r.get("account", "unknown")
         same_account = _record_matches_account(r, account_name)
+
+        # Recurring daily job digest: individual job URLs are deduplicated by job_digest_seen.json;
+        # allow cross-day and cross-account digests unless the exact full body hash matches.
+        if cand_is_job_digest:
+            r_cal_date = _extract_item_calendar_date(r)
+            if (not same_account) or (cand_date and r_cal_date and r_cal_date != cand_date):
+                if (cand_hash and r_hash and cand_hash == r_hash) or (
+                    cand_body_hash and r_body_hash and cand_body_hash == r_body_hash
+                ):
+                    return True, (
+                        f"[正文完全重复拦截] 候选文章与历史记录 '{r_title}' ({r_date}, {r_acc}) 正文完全一致！"
+                    )
+                continue
 
         # 1. Exact DOI match violation (global across accounts)
         if cand_doi and r_doi and cand_doi.lower() == r_doi.lower():
@@ -1212,6 +1275,30 @@ def check_upstream_candidate_duplicate(
     # are reusable across days and MUST NOT be blocked by historical domain_tag or topic_name entries.
     if is_taxonomy_only:
         return False, "PASS", {"match_type": "TAXONOMY_DIRECTION", "source_backed": False}
+
+    # 1d. Recurring daily job digest: allow daily publication (individual job URLs are deduplicated
+    # in job_harvester.py via 14-day cooldown). Only block a second digest for the same account on
+    # the exact same calendar day.
+    if is_recurring_job_digest(candidate):
+        cand_date = _extract_item_calendar_date(candidate, default_today=True)
+        hist_entries = (
+            records_override
+            if records_override is not None
+            else (load_ledger().get("records", []) or load_ledger().get("articles", []))
+        )
+        for entry in hist_entries:
+            if ignore_appmsgid is not None and str(entry.get("appmsgid", "")) == str(ignore_appmsgid):
+                continue
+            if not _record_matches_account(entry, account_name):
+                continue
+            if is_recurring_job_digest(entry) and _extract_item_calendar_date(entry) == cand_date:
+                hist_title = str(entry.get("source_title") or entry.get("title") or "").strip()
+                return (
+                    True,
+                    f"Same-day job digest already exists for {account_name} on {cand_date}: '{hist_title}'",
+                    {"match_type": "SAME_DAY_JOB_DIGEST", "matched_title": hist_title, "date": cand_date},
+                )
+        return False, "PASS", {"match_type": "RECURRING_JOB_DIGEST", "source_backed": True}
 
     # 2. Standard 3-layer ledger check (DOI, normalized URL, source_id, title similarity, content 3-gram)
     art_proxy = {
