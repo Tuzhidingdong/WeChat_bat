@@ -42,7 +42,7 @@ ARTIFICIAL_PDF_SUBDIRS: dict[str, str] = {
 }
 
 _DOI_RE = re.compile(r"\b(10\.\d{4,9}/[-._;()/:A-Za-z0-9]+)\b")
-_MIN_PDF_BYTES = 1024
+_MIN_PDF_BYTES = 128
 
 
 def get_artificial_pdf_dir(
@@ -87,55 +87,79 @@ def _extract_pdf_signals(pdf_path: Path) -> tuple[bool, str, str, list[str]]:
     try:
         st = pdf_path.stat()
         if st.st_size < _MIN_PDF_BYTES:
+            print(f"  [ArtificialPDF] Skipping unreadable/invalid PDF: {pdf_path.name} (size={st.st_size} < {_MIN_PDF_BYTES})")
             return False, "", "", []
         with pdf_path.open("rb") as f:
-            if f.read(5) != b"%PDF-":
+            header = f.read(5)
+            if header != b"%PDF-":
+                print(f"  [ArtificialPDF] Skipping unreadable/invalid PDF: {pdf_path.name} (invalid PDF header)")
                 return False, "", "", []
-    except OSError:
+    except OSError as exc:
+        print(f"  [ArtificialPDF] Skipping unreadable/invalid PDF: {pdf_path.name} (OSError: {exc})")
         return False, "", "", []
 
     doi = ""
     title = ""
     authors: list[str] = []
 
+    fitz_mod = None
     try:
-        import fitz  # PyMuPDF
-
-        with fitz.open(str(pdf_path)) as doc:
-            if len(doc) == 0:
-                return False, "", "", []
-            meta = doc.metadata or {}
-            meta_title = str(meta.get("title") or "").strip()
-            if len(meta_title) >= 8 and not meta_title.lower().endswith(".pdf"):
-                title = meta_title
-            meta_author = str(meta.get("author") or "").strip()
-            if meta_author:
-                authors = [a.strip() for a in re.split(r"[;,]", meta_author) if a.strip()][:8]
-            for field in (meta.get("doi"), meta.get("subject"), meta.get("keywords"), meta.get("title")):
-                if field and not doi:
-                    m = _DOI_RE.search(str(field))
-                    if m:
-                        doi = _normalize_doi(m.group(1))
-            if not doi:
-                for page_idx in range(min(3, len(doc))):
-                    text = doc[page_idx].get_text("text") or ""
-                    m = _DOI_RE.search(text)
-                    if m:
-                        doi = _normalize_doi(m.group(1))
-                        break
-            if not title:
-                first_lines = [
-                    ln.strip()
-                    for ln in (doc[0].get_text("text") or "").splitlines()
-                    if 15 <= len(ln.strip()) <= 220 and not ln.strip().lower().startswith(("http", "doi:", "www."))
-                ]
-                if first_lines:
-                    title = first_lines[0]
+        import pymupdf as fitz_mod  # type: ignore[no-redef]
     except ImportError:
-        # PyMuPDF unavailable in a minimal test env; header check already passed.
-        pass
-    except Exception:
-        return False, "", "", []
+        try:
+            import fitz as fitz_mod  # type: ignore[no-redef]
+        except ImportError:
+            fitz_mod = None
+
+    if fitz_mod is not None:
+        doc = None
+        try:
+            doc = fitz_mod.open(str(pdf_path))
+            page_count = len(doc)
+        except Exception as exc:
+            print(f"  [ArtificialPDF] Skipping unreadable/invalid PDF: {pdf_path.name} (open failed: {exc})")
+            return False, "", "", []
+        try:
+            if page_count == 0:
+                print(f"  [ArtificialPDF] Skipping unreadable/invalid PDF: {pdf_path.name} (0 pages)")
+                return False, "", "", []
+            try:
+                meta = doc.metadata or {}
+                meta_title = str(meta.get("title") or "").strip()
+                if len(meta_title) >= 8 and not meta_title.lower().endswith(".pdf"):
+                    title = meta_title
+                meta_author = str(meta.get("author") or "").strip()
+                if meta_author:
+                    authors = [a.strip() for a in re.split(r"[;,]", meta_author) if a.strip()][:8]
+                for field in (meta.get("doi"), meta.get("subject"), meta.get("keywords"), meta.get("title")):
+                    if field and not doi:
+                        m = _DOI_RE.search(str(field))
+                        if m:
+                            doi = _normalize_doi(m.group(1))
+                if not doi:
+                    for page_idx in range(min(3, page_count)):
+                        text = doc[page_idx].get_text("text") or ""
+                        m = _DOI_RE.search(text)
+                        if m:
+                            doi = _normalize_doi(m.group(1))
+                            break
+                if not title:
+                    first_lines = [
+                        ln.strip()
+                        for ln in (doc[0].get_text("text") or "").splitlines()
+                        if 15 <= len(ln.strip()) <= 220 and not ln.strip().lower().startswith(("http", "doi:", "www."))
+                    ]
+                    if first_lines:
+                        title = first_lines[0]
+            except Exception as exc:
+                # Valid PDF with >=1 page; do not reject just because metadata/text extraction quirked.
+                print(f"  [ArtificialPDF] Metadata/text extraction warning for {pdf_path.name}: {exc}")
+        finally:
+            if doc is not None:
+                try:
+                    doc.close()
+                except Exception:
+                    pass
 
     if not doi:
         m = _DOI_RE.search(pdf_path.stem.replace("_", "/"))
@@ -273,7 +297,6 @@ def resolve_artificial_pdf_paper(
 
         ok, extracted_doi, fallback_title, fallback_authors = _extract_pdf_signals(pdf_file)
         if not ok:
-            print(f"  [ArtificialPDF] Skipping unreadable/invalid PDF: {pdf_file.name}")
             skipped_invalid += 1
             continue
 

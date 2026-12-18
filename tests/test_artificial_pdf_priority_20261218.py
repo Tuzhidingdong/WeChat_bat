@@ -15,16 +15,17 @@ from scripts.artificial_pdf import (
 
 
 def _make_pdf(path: Path, text: str, *, title: str = "", author: str = "") -> None:
-    import fitz
+    try:
+        import pymupdf as fitz  # type: ignore[no-redef]
+    except ImportError:
+        import fitz  # type: ignore[no-redef]
 
     doc = fitz.open()
     page = doc.new_page()
-    # Pad text slightly so file size comfortably exceeds _MIN_PDF_BYTES
-    body = text + "\n" + ("Supplemental scientific manuscript body text. " * 40)
-    page.insert_text((72, 72), body)
+    page.insert_text((72, 72), text)
     doc.set_metadata({"title": title, "author": author})
     path.parent.mkdir(parents=True, exist_ok=True)
-    doc.save(str(path))
+    doc.save(str(path), deflate=True)
     doc.close()
 
 

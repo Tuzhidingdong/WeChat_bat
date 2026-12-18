@@ -2156,10 +2156,26 @@ def run_controller(
             if key in ordered_accounts and value.get("status") != "COMPLETED"
         ]
         active_nonterminal_states = {"running", "queued", "starting", "pending"}
-        blocking_unresolved = [
-            job for job in unresolved
-            if failures or pending_accounts or str(job.get("remote_job_state") or "").strip().lower() in active_nonterminal_states
-        ]
+        blocking_unresolved = []
+        for job in unresolved:
+            rstate = str(job.get("remote_job_state") or "").strip().lower()
+            if failures or pending_accounts:
+                blocking_unresolved.append(job)
+                continue
+            if rstate in active_nonterminal_states:
+                # All target accounts already completed their drafts; verify a leftover
+                # "running" record is actually alive before forcing NEEDS_RECOVERY (Exit 2).
+                obs_state = ""
+                try:
+                    from scripts.opencode_cli_runner import inspect_cli_job_lifecycle
+                    obs = inspect_cli_job_lifecycle(ROOT, str(job.get("job_id") or ""))
+                    obs_state = str((obs or {}).get("state") or "").strip().upper()
+                except Exception:
+                    obs_state = ""
+                if obs_state.startswith(("DEAD_", "TERMINAL_")):
+                    job["observed_lifecycle_state"] = obs_state
+                    continue
+                blocking_unresolved.append(job)
         manifest["status"] = (
             "NEEDS_RECOVERY" if failures or pending_accounts or blocking_unresolved
             else "COMPLETED"
