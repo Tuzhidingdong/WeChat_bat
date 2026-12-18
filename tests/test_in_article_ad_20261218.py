@@ -119,3 +119,21 @@ def test_unavailable_or_failed_ad_ui_is_non_blocking():
     res3 = nca._configure_in_article_ad_on_current_article(page3, "research_subscription", {"slot": 2})
     assert res3["status"] == "ERROR:TimeoutError"
     assert page3.closed_dialog is True
+
+
+def test_dismiss_education_dialog_handles_outer_wrapper():
+    class _FakeEduPage:
+        def __init__(self):
+            self.waited = 0
+
+        def evaluate(self, script: str, arg=None):
+            if ".education-dialog" in script and "weui-desktop-dialog__close-btn" in script:
+                return True
+            return False
+
+        def wait_for_timeout(self, ms: int):
+            self.waited += ms
+
+    edu_page = _FakeEduPage()
+    assert nca._dismiss_education_dialog(edu_page) is True
+    assert edu_page.waited == 400

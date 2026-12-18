@@ -151,6 +151,66 @@ def _read_locator(locator) -> str:
     ))
 
 
+def _dismiss_education_dialog(page) -> bool:
+    """Best-effort dismiss WeChat's floating `.education-dialog` overlay if visible."""
+    try:
+        dismissed = bool(page.evaluate(
+            """() => {
+              const norm = (s) => String(s || "").replace(/\\s+/g, " ").trim();
+              const isVisible = (el) => {
+                if (!el) return false;
+                const st = window.getComputedStyle(el);
+                if (!st || st.display === "none" || st.visibility === "hidden" || st.opacity === "0") return false;
+                const r = el.getBoundingClientRect();
+                return r.width > 0 && r.height > 0;
+              };
+              const wrappers = [...document.querySelectorAll(
+                ".education-dialog, .weui-desktop-dialog__wrp.education-dialog"
+              )].filter((el) => isVisible(el));
+              if (wrappers.length === 0) return false;
+              const dlg = wrappers[0];
+              const closeBtn = dlg.querySelector(
+                ".weui-desktop-dialog__close-btn, [aria-label='关闭'], .close, .icon_close"
+              );
+              if (closeBtn && isVisible(closeBtn)) {
+                closeBtn.click();
+                return true;
+              }
+              const labels = new Set(["知道了", "我知道了", "跳过", "关闭", "取消", "确定", "立即体验"]);
+              const btns = [...dlg.querySelectorAll("button, a, span")].filter((el) => {
+                if (!isVisible(el)) return false;
+                return labels.has(norm(el.innerText || el.textContent));
+              });
+              btns.sort((a, b) => a.querySelectorAll("*").length - b.querySelectorAll("*").length);
+              if (btns.length > 0) {
+                btns[0].click();
+                return true;
+              }
+              return false;
+            }"""
+        ))
+        if dismissed:
+            page.wait_for_timeout(400)
+        return dismissed
+    except Exception:
+        return False
+
+
+def _goto_editor(page, editor_url: str) -> None:
+    """Navigate to the draft editor with one retry for transient HTTP/2 resets."""
+    for attempt in range(2):
+        try:
+            page.goto(editor_url, wait_until="domcontentloaded", timeout=45000)
+            return
+        except Exception as exc:
+            msg = str(exc)
+            transient = any(tok in msg for tok in ("ERR_HTTP2_PROTOCOL_ERROR", "ERR_CONNECTION_RESET", "ERR_NETWORK_CHANGED"))
+            if attempt == 0 and transient:
+                page.wait_for_timeout(1500)
+                continue
+            raise
+
+
 def _current_article(page, selectors: dict, target: dict) -> None:
     item_selector = selectors.get("collection_article_item", "")
     if not item_selector:
@@ -165,7 +225,14 @@ def _current_article(page, selectors: dict, target: dict) -> None:
         )
     if not matches.is_visible() or not matches.is_enabled():
         raise NativeCollectionAssignmentError(f"Article navigation is not visible for slot {target['slot']}.")
-    matches.click(timeout=8000)
+    _dismiss_education_dialog(page)
+    try:
+        matches.click(timeout=8000)
+    except Exception as exc:
+        if "education-dialog" in str(exc) and _dismiss_education_dialog(page):
+            matches.click(timeout=8000)
+        else:
+            raise
     title_selector = selectors.get("title", "")
     page.locator(title_selector).wait_for(state="visible", timeout=10000)
     _one_visible(page, title_selector, "title")
@@ -1056,7 +1123,7 @@ def assign_native_collections_on_page(
     unassigned_text = normalize_text(config.get("collection_unassigned_text"))
 
     editor_url = build_editor_url(appmsgid, token)
-    page.goto(editor_url, wait_until="domcontentloaded", timeout=45000)
+    _goto_editor(page, editor_url)
     page.wait_for_timeout(1200)
     opened = parse_qs(urlsplit(page.url).query).get("appmsgid", [""])[0]
     if opened != str(appmsgid):
@@ -1064,17 +1131,7 @@ def assign_native_collections_on_page(
             f"WeChat did not open the requested saved draft (expected appmsgid={appmsgid}, observed={opened!r})."
         )
     _verify_account(page, selectors, account_display_name)
-
-    def _dismiss_education_dialog() -> None:
-        try:
-            edu_close = page.locator(".education-dialog__body .weui-desktop-dialog__close-btn, .education-dialog__body button:has-text('知道了')")
-            if edu_close.count() > 0 and edu_close.first.is_visible():
-                edu_close.first.click(timeout=3000)
-                page.wait_for_timeout(500)
-        except Exception:
-            pass
-
-    _dismiss_education_dialog()
+    _dismiss_education_dialog(page)
 
     # Each article follows the confirmed UI path. Already-correct assignments remain idempotent.
     slot_errors: list[str] = []
@@ -1119,10 +1176,10 @@ def assign_native_collections_on_page(
                 break
         if not transient_retry:
             break
-        page.goto(editor_url, wait_until="domcontentloaded", timeout=45000)
+        _goto_editor(page, editor_url)
         page.wait_for_timeout(1200)
         _verify_account(page, selectors, account_display_name)
-        _dismiss_education_dialog()
+        _dismiss_education_dialog(page)
 
     if slot_errors:
         raise NativeCollectionAssignmentError(
@@ -1162,12 +1219,13 @@ def assign_native_collections_on_page(
         )
 
     # Re-open the persisted editor state. A toast alone is not sufficient evidence.
-    page.goto(editor_url, wait_until="domcontentloaded", timeout=45000)
+    _goto_editor(page, editor_url)
     page.wait_for_timeout(1200)
     opened = parse_qs(urlsplit(page.url).query).get("appmsgid", [""])[0]
     if opened != str(appmsgid):
         raise NativeCollectionAssignmentError("Saved draft could not be reopened for collection read-back.")
     _verify_account(page, selectors, account_display_name)
+    _dismiss_education_dialog(page)
     verified = []
     for target in targets:
         _current_article(page, selectors, target)
