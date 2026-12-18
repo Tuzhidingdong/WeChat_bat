@@ -1824,7 +1824,9 @@ def _recover_existing_draft_collections(
             except Exception:
                 pass
 
-    verified = bool(res.get("verified"))
+    verified = bool(res.get("verified")) or str(res.get("collection_state") or "") == "DRAFT_SELECTION_VERIFIED"
+    verified_targets = res.get("targets") if isinstance(res.get("targets"), list) and res.get("targets") else targets
+    verified_titles = [t.get("title") for t in verified_targets if isinstance(t, dict) and t.get("title")] or (ledger_record or {}).get("titles") or []
     collection_state = "DRAFT_SELECTION_VERIFIED" if verified else "NATIVE_ASSIGNMENT_PENDING"
     if ledger_record and ledger_record.get("key"):
         DraftDeliveryLedger().transition(
@@ -1837,11 +1839,11 @@ def _recover_existing_draft_collections(
     return {
         "success": verified,
         "appmsgid": str(appmsgid),
-        "articles_count": int((ledger_record or {}).get("articles_count") or 4),
-        "titles": (ledger_record or {}).get("titles") or [],
+        "articles_count": int((ledger_record or {}).get("articles_count") or len(verified_targets) or 4),
+        "titles": verified_titles,
         "delivery_state": "DRAFT_CREATED" if verified else "DRAFT_CREATED_COLLECTION_PENDING",
         "collection_state": collection_state,
-        "collection_targets": targets,
+        "collection_targets": verified_targets,
         "collection_error": res.get("error"),
         "draft_readback_verification": {"verified": verified},
         "recovery_required": not verified,

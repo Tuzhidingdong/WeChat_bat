@@ -763,8 +763,10 @@ def _configure_in_article_ad_on_current_article(page, account_key: str, target: 
     slot = int(target.get("slot") or 0)
     current = _read_in_article_ad_status(page)
     if current == "ENABLED":
+        print(f"  [InArticleAd] Slot {slot}: ALREADY_ENABLED (no change)")
         return {"status": "ALREADY_ENABLED", "selected_categories": []}
     if current != "DISABLED":
+        print(f"  [InArticleAd] Slot {slot}: UNAVAILABLE (status={current})")
         return {"status": "UNAVAILABLE", "selected_categories": []}
 
     dialog_opened = False
@@ -1254,6 +1256,7 @@ def assign_native_collections_on_page(
             "ad_categories": ad_info.get("selected_categories", []),
         })
     return {
+        "verified": True,
         "collection_state": "DRAFT_SELECTION_VERIFIED",
         "native_album_membership": "PENDING_PUBLICATION",
         "verification_scope": "SAVED_DRAFT_EDITOR_READBACK",
