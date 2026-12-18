@@ -31,17 +31,20 @@ class _FakeAdPage:
 
     def evaluate(self, script: str, arg=None):
         self.eval_calls += 1
-        if "不开启文中广告" in script and "ENABLED" in script:
+        if "auto_insert_count_tips" in script and "ENABLED" in script:
             return self.status
         if "scrollIntoView" in script and "不开启文中广告" in script:
             return not self.fail_open
+        if ".weui-desktop-dialog" in script and "some((el)" in script:
+            return not (self.fail_open or self.fail_wait)
         if "SMART_INSERT_NOT_FOUND" in script:
             return "OK"
         if "isGreen" in script:
             return list(self.chips)
         if "labelsToClick" in script:
-            self.clicked_labels.extend(arg or [])
-            return len(arg or [])
+            labels = arg.get("labelsToClick") if isinstance(arg, dict) else (arg or [])
+            self.clicked_labels.extend(labels)
+            return len(labels)
         if "确认" in script and "btns[0].click()" in script:
             self.status = "ENABLED"
             return True
@@ -114,11 +117,49 @@ def test_unavailable_or_failed_ad_ui_is_non_blocking():
     page2 = _FakeAdPage("DISABLED", fail_open=True)
     assert nca._configure_in_article_ad_on_current_article(page2, "research_subscription", {"slot": 1})["status"] == "TRIGGER_NOT_FOUND"
 
-    # When trigger click succeeded but wait_for_function timed out, any lingering dialog must be closed
+    # When trigger click succeeded but dialog/iframe never appeared, any lingering dialog must be closed
     page3 = _FakeAdPage("DISABLED", fail_wait=True)
     res3 = nca._configure_in_article_ad_on_current_article(page3, "research_subscription", {"slot": 2})
-    assert res3["status"] == "ERROR:TimeoutError"
+    assert res3["status"] == "DIALOG_NOT_FOUND"
     assert page3.closed_dialog is True
+
+
+def test_ad_dialog_inside_child_iframe():
+    class _FakeChildFrame:
+        url = "https://mp.weixin.qq.com/promotion/in_article_ad"
+
+        def __init__(self, parent):
+            self.parent = parent
+            self.clicked = []
+
+        def is_detached(self):
+            return False
+
+        def evaluate(self, script: str, arg=None):
+            if "document.body?.innerText" in script and "智能插入" in script:
+                return True
+            if "SMART_INSERT_NOT_FOUND" in script:
+                assert arg is True  # isIframe=True
+                return "OK"
+            if "isGreen" in script:
+                return [
+                    {"label": "教育", "selected": False},
+                    {"label": "游戏", "selected": False},
+                ]
+            if "labelsToClick" in script:
+                self.clicked.extend(arg["labelsToClick"])
+                return len(arg["labelsToClick"])
+            if "确认" in script and "btns[0].click()" in script:
+                self.parent.status = "ENABLED"
+                return True
+            return None
+
+    page = _FakeAdPage("DISABLED", fail_wait=True)  # main frame has only title, not form body
+    child = _FakeChildFrame(page)
+    page.frames = [child]
+    res = nca._configure_in_article_ad_on_current_article(page, "research_subscription", {"slot": 2})
+    assert res["status"] == "ENABLED_SMART_INSERT"
+    assert set(child.clicked) == {"教育", "游戏"}
 
 
 def test_dismiss_education_dialog_handles_outer_wrapper():

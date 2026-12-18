@@ -670,8 +670,31 @@ def _read_in_article_ad_status(page) -> str:
                 const r = el.getBoundingClientRect();
                 return r.width > 0 && r.height > 0;
               };
+              const classify = (txt) => {
+                if (txt.includes("不开启文中广告") || txt.includes("不展示文中广告") || txt.includes("未开启文中广告")) {
+                  return "DISABLED";
+                }
+                if (
+                  txt.includes("智能插入")
+                  || txt.includes("手动插入")
+                  || txt.includes("开启文中广告")
+                  || txt.includes("展示文中广告")
+                ) {
+                  return "ENABLED";
+                }
+                return null;
+              };
+              // 1. Confirmed WeChat editor ad status element
+              const direct = [...document.querySelectorAll(".auto_insert_count_tips, .js_insert_ad_allow_click")];
+              for (const el of direct) {
+                if (!isVisible(el)) continue;
+                const txt = norm(el.innerText || el.textContent);
+                const hit = classify(txt);
+                if (hit) return hit;
+              }
+              // 2. Fallback: generic setting row containing '广告'
               const rows = [...document.querySelectorAll(
-                ".setting-group__item, .weui-desktop-form__control-group, .appmsg_setting_item, div, section, li"
+                ".setting-group__item, .setting-group__checkbox-item, .weui-desktop-form__control-group, .appmsg_setting_item, div, section, li"
               )];
               const matches = [];
               for (const row of rows) {
@@ -679,19 +702,14 @@ def _read_in_article_ad_status(page) -> str:
                 const txt = norm(row.innerText || row.textContent);
                 if (!txt || txt.length > 220) continue;
                 if (!txt.includes("广告")) continue;
-                if (!(txt.includes("文中广告") || txt.includes("关键词广告") || txt.includes("留言区广告"))) continue;
                 if (txt.includes("程序化广告") && txt.includes("插入方式")) continue;
+                if (!(txt.includes("文中广告") || txt.includes("智能插入") || txt.includes("手动插入") || txt.includes("关键词广告") || txt.includes("留言区广告"))) continue;
                 matches.push({ el: row, txt });
               }
               matches.sort((a, b) => a.el.querySelectorAll("*").length - b.el.querySelectorAll("*").length);
               for (const item of matches) {
-                const txt = item.txt;
-                if (txt.includes("不开启文中广告") || txt.includes("不展示文中广告") || txt.includes("未开启文中广告")) {
-                  return "DISABLED";
-                }
-                if (txt.includes("文中广告")) {
-                  return "ENABLED";
-                }
+                const hit = classify(item.txt);
+                if (hit) return hit;
               }
               return "UNAVAILABLE";
             }"""
@@ -699,6 +717,53 @@ def _read_in_article_ad_status(page) -> str:
         return str(status or "UNAVAILABLE")
     except Exception:
         return "UNAVAILABLE"
+
+
+def _find_ad_dialog_context(page, timeout_ms: int = 8000):
+    """Locate the Playwright page or child iframe hosting the '程序化广告' form body."""
+    check_js = """() => {
+      const txt = String(document.body?.innerText || "");
+      return txt.includes("智能插入") || (txt.includes("插入方式") && txt.includes("商品类目"));
+    }"""
+    main_frame = getattr(page, "main_frame", None)
+    steps = max(1, int(timeout_ms) // 250)
+    for _ in range(steps):
+        # 1. Check main page (only if a visible dialog contains the controls, avoiding unrelated body text)
+        try:
+            in_main = bool(page.evaluate(
+                """() => {
+                  const norm = (s) => String(s || "").replace(/\\s+/g, " ").trim();
+                  const isVisible = (el) => {
+                    if (!el) return false;
+                    const st = window.getComputedStyle(el);
+                    if (!st || st.display === "none" || st.visibility === "hidden" || st.opacity === "0") return false;
+                    const r = el.getBoundingClientRect();
+                    return r.width > 0 && r.height > 0;
+                  };
+                  return [...document.querySelectorAll(".weui-desktop-dialog, [role='dialog'], .dialog_wrp")].some((el) => {
+                    if (!isVisible(el)) return false;
+                    const t = norm(el.innerText || el.textContent);
+                    return t.includes("智能插入") || (t.includes("插入方式") && t.includes("商品类目"));
+                  });
+                }"""
+            ))
+            if in_main:
+                return page, False
+        except Exception:
+            pass
+        # 2. Check all child iframes (WeChat embeds '程序化广告' body inside an iframe)
+        for frame in list(getattr(page, "frames", []) or []):
+            if frame is main_frame:
+                continue
+            try:
+                if hasattr(frame, "is_detached") and frame.is_detached():
+                    continue
+                if bool(frame.evaluate(check_js)):
+                    return frame, True
+            except Exception:
+                continue
+        page.wait_for_timeout(250)
+    return None, False
 
 
 def _close_ad_dialog_if_open(page) -> None:
@@ -800,25 +865,34 @@ def _configure_in_article_ad_on_current_article(page, account_key: str, target: 
             return {"status": "TRIGGER_NOT_FOUND", "selected_categories": []}
 
         # Mark dialog as potentially opened immediately after clicking so `finally`
-        # always cleans up any overlay/modal even if `wait_for_function` times out.
+        # always cleans up any overlay/modal even if locating the dialog/iframe times out.
         dialog_opened = True
 
-        page.wait_for_function(
-            """() => {
-              const txt = document.body?.innerText || "";
-              return (
-                txt.includes("程序化广告")
-                || (txt.includes("插入方式") && txt.includes("商品类目"))
-                || (txt.includes("智能插入") && txt.includes("不展示文中广告"))
-              );
-            }""",
-            timeout=5000,
-        )
+        # Wait for the '程序化广告' form body either inline in the dialog or inside a child iframe.
+        target_ctx, is_iframe = _find_ad_dialog_context(page, timeout_ms=8000)
+        if target_ctx is None:
+            frame_urls = [str(getattr(f, "url", ""))[:120] for f in list(getattr(page, "frames", []) or []) if f is not getattr(page, "main_frame", None)][:5]
+            dlg_html = ""
+            try:
+                dlg_html = str(page.evaluate(
+                    """() => {
+                      const d = [...document.querySelectorAll(".weui-desktop-dialog, [role='dialog']")].find((el) => {
+                        const r = el.getBoundingClientRect();
+                        return r.width > 0 && r.height > 0 && (el.innerText || "").includes("程序化广告");
+                      });
+                      return d ? String(d.innerHTML || "").replace(/\\s+/g, " ").slice(0, 200) : "none";
+                    }"""
+                ) or "")
+            except Exception:
+                pass
+            print(f"  [InArticleAd] Slot {slot}: DIALOG_NOT_FOUND | frames={frame_urls} | html={dlg_html}")
+            return {"status": "DIALOG_NOT_FOUND", "selected_categories": []}
+
         page.wait_for_timeout(300)
 
-        # Ensure '文中广告' tab is active and '智能插入' radio is selected
-        radio_state = page.evaluate(
-            """() => {
+        # Ensure '智能插入' radio is selected
+        radio_state = target_ctx.evaluate(
+            """(isIframe) => {
               const norm = (s) => String(s || "").replace(/\\s+/g, " ").trim();
               const isVisible = (el) => {
                 if (!el) return false;
@@ -827,18 +901,23 @@ def _configure_in_article_ad_on_current_article(page, account_key: str, target: 
                 const r = el.getBoundingClientRect();
                 return r.width > 0 && r.height > 0;
               };
-              const dialogs = [...document.querySelectorAll(
-                ".weui-desktop-dialog, [role='dialog'], .dialog_wrp, div"
-              )].filter((el) => {
-                if (!isVisible(el)) return false;
-                const t = norm(el.innerText || el.textContent);
-                return t.includes("程序化广告") && t.includes("文中广告") && (t.includes("插入方式") || t.includes("智能插入"));
-              });
-              dialogs.sort((a, b) => a.querySelectorAll("*").length - b.querySelectorAll("*").length);
-              const dlg = dialogs[0];
+              let dlg = null;
+              if (isIframe) {
+                dlg = document.body;
+              } else {
+                const dialogs = [...document.querySelectorAll(
+                  ".weui-desktop-dialog, [role='dialog'], .dialog_wrp, div"
+                )].filter((el) => {
+                  if (!isVisible(el)) return false;
+                  const t = norm(el.innerText || el.textContent);
+                  return t.includes("智能插入") || (t.includes("插入方式") && t.includes("商品类目"));
+                });
+                dialogs.sort((a, b) => a.querySelectorAll("*").length - b.querySelectorAll("*").length);
+                dlg = dialogs[0] || null;
+              }
               if (!dlg) return "DIALOG_NOT_FOUND";
 
-              // Ensure '智能插入' radio is selected
+              // Ensure '文中广告' tab is clicked if present and not already showing '智能插入'
               const smartLabels = [...dlg.querySelectorAll("label, span, div")].filter((el) => {
                 if (!isVisible(el)) return false;
                 return norm(el.innerText || el.textContent) === "智能插入";
@@ -850,16 +929,18 @@ def _configure_in_article_ad_on_current_article(page, account_key: str, target: 
                 (smartLabels[0].closest("label") || smartLabels[0]).click();
               }
               return "OK";
-            }"""
+            }""",
+            arg=is_iframe,
         )
         if radio_state != "OK":
+            print(f"  [InArticleAd] Slot {slot}: {radio_state}")
             return {"status": str(radio_state), "selected_categories": []}
 
         page.wait_for_timeout(300)
 
         # Read available category chips and their current selection state
-        chips = page.evaluate(
-            """() => {
+        chips = target_ctx.evaluate(
+            """(isIframe) => {
               const norm = (s) => String(s || "").replace(/\\s+/g, " ").trim();
               const isVisible = (el) => {
                 if (!el) return false;
@@ -874,15 +955,20 @@ def _configure_in_article_ad_on_current_article(page, account_key: str, target: 
                 const r = Number(m[1]), g = Number(m[2]), b = Number(m[3]);
                 return g > 130 && g > r + 40 && g > b + 20;
               };
-              const dialogs = [...document.querySelectorAll(
-                ".weui-desktop-dialog, [role='dialog'], .dialog_wrp, div"
-              )].filter((el) => {
-                if (!isVisible(el)) return false;
-                const t = norm(el.innerText || el.textContent);
-                return t.includes("程序化广告") && (t.includes("商品类目") || t.includes("插入方式"));
-              });
-              dialogs.sort((a, b) => a.querySelectorAll("*").length - b.querySelectorAll("*").length);
-              const dlg = dialogs[0];
+              let dlg = null;
+              if (isIframe) {
+                dlg = document.body;
+              } else {
+                const dialogs = [...document.querySelectorAll(
+                  ".weui-desktop-dialog, [role='dialog'], .dialog_wrp, div"
+                )].filter((el) => {
+                  if (!isVisible(el)) return false;
+                  const t = norm(el.innerText || el.textContent);
+                  return t.includes("商品类目") || t.includes("插入方式");
+                });
+                dialogs.sort((a, b) => a.querySelectorAll("*").length - b.querySelectorAll("*").length);
+                dlg = dialogs[0] || null;
+              }
               if (!dlg) return [];
 
               const ignore = new Set([
@@ -917,7 +1003,8 @@ def _configure_in_article_ad_on_current_article(page, account_key: str, target: 
                 }
               }
               return [...byText.values()].map(({ label, selected }) => ({ label, selected }));
-            }"""
+            }""",
+            arg=is_iframe,
         ) or []
 
         available_labels = [str(c.get("label") or "") for c in chips if isinstance(c, dict)]
@@ -926,8 +1013,8 @@ def _configure_in_article_ad_on_current_article(page, account_key: str, target: 
         to_click = [label for label in chosen if label not in already_selected]
 
         if to_click:
-            page.evaluate(
-                """(labelsToClick) => {
+            target_ctx.evaluate(
+                """({labelsToClick, isIframe}) => {
                   const targetSet = new Set(labelsToClick || []);
                   const norm = (s) => String(s || "").replace(/\\s+/g, " ").trim();
                   const isVisible = (el) => {
@@ -937,15 +1024,20 @@ def _configure_in_article_ad_on_current_article(page, account_key: str, target: 
                     const r = el.getBoundingClientRect();
                     return r.width > 0 && r.height > 0;
                   };
-                  const dialogs = [...document.querySelectorAll(
-                    ".weui-desktop-dialog, [role='dialog'], .dialog_wrp, div"
-                  )].filter((el) => {
-                    if (!isVisible(el)) return false;
-                    const t = norm(el.innerText || el.textContent);
-                    return t.includes("程序化广告") && (t.includes("商品类目") || t.includes("插入方式"));
-                  });
-                  dialogs.sort((a, b) => a.querySelectorAll("*").length - b.querySelectorAll("*").length);
-                  const dlg = dialogs[0];
+                  let dlg = null;
+                  if (isIframe) {
+                    dlg = document.body;
+                  } else {
+                    const dialogs = [...document.querySelectorAll(
+                      ".weui-desktop-dialog, [role='dialog'], .dialog_wrp, div"
+                    )].filter((el) => {
+                      if (!isVisible(el)) return false;
+                      const t = norm(el.innerText || el.textContent);
+                      return t.includes("商品类目") || t.includes("插入方式");
+                    });
+                    dialogs.sort((a, b) => a.querySelectorAll("*").length - b.querySelectorAll("*").length);
+                    dlg = dialogs[0] || null;
+                  }
                   if (!dlg) return 0;
                   const clicked = new Set();
                   const nodes = [...dlg.querySelectorAll("span, label, button, li, div, a")].filter((el) => {
@@ -961,52 +1053,60 @@ def _configure_in_article_ad_on_current_article(page, account_key: str, target: 
                   }
                   return clicked.size;
                 }""",
-                arg=to_click,
+                arg={"labelsToClick": to_click, "isIframe": is_iframe},
             )
             page.wait_for_timeout(250)
 
-        # Keep existing/chosen categories; click '确认' (or '确定')
-        confirmed = page.evaluate(
-            """() => {
-              const norm = (s) => String(s || "").replace(/\\s+/g, " ").trim();
-              const isVisible = (el) => {
-                if (!el) return false;
-                const st = window.getComputedStyle(el);
-                if (!st || st.display === "none" || st.visibility === "hidden" || st.opacity === "0") return false;
-                const r = el.getBoundingClientRect();
-                return r.width > 0 && r.height > 0;
-              };
-              const dialogs = [...document.querySelectorAll(
-                ".weui-desktop-dialog, [role='dialog'], .dialog_wrp, div"
-              )].filter((el) => {
-                if (!isVisible(el)) return false;
-                const t = norm(el.innerText || el.textContent);
-                return t.includes("程序化广告") && (t.includes("确认") || t.includes("确定"));
-              });
-              dialogs.sort((a, b) => a.querySelectorAll("*").length - b.querySelectorAll("*").length);
-              const dlg = dialogs[0];
-              if (!dlg) return false;
-              const btns = [...dlg.querySelectorAll("button, a")].filter((el) => {
-                if (!isVisible(el)) return false;
-                const t = norm(el.innerText || el.textContent);
-                return (t === "确认" || t === "确定") && !el.disabled && !String(el.className || "").includes("disabled");
-              });
-              if (btns.length > 0) {
-                btns[0].click();
-                return true;
-              }
-              return false;
-            }"""
-        )
+        # Click '确认' (or '确定') inside the iframe/dialog; if inside an iframe and button lives in outer modal, try page too.
+        confirm_js = """(isIframe) => {
+          const norm = (s) => String(s || "").replace(/\\s+/g, " ").trim();
+          const isVisible = (el) => {
+            if (!el) return false;
+            const st = window.getComputedStyle(el);
+            if (!st || st.display === "none" || st.visibility === "hidden" || st.opacity === "0") return false;
+            const r = el.getBoundingClientRect();
+            return r.width > 0 && r.height > 0;
+          };
+          let dlg = null;
+          if (isIframe) {
+            dlg = document.body;
+          } else {
+            const dialogs = [...document.querySelectorAll(
+              ".weui-desktop-dialog, [role='dialog'], .dialog_wrp, div"
+            )].filter((el) => {
+              if (!isVisible(el)) return false;
+              const t = norm(el.innerText || el.textContent);
+              return t.includes("程序化广告") && (t.includes("确认") || t.includes("确定"));
+            });
+            dialogs.sort((a, b) => a.querySelectorAll("*").length - b.querySelectorAll("*").length);
+            dlg = dialogs[0] || null;
+          }
+          if (!dlg) return false;
+          const btns = [...dlg.querySelectorAll("button, a")].filter((el) => {
+            if (!isVisible(el)) return false;
+            const t = norm(el.innerText || el.textContent);
+            return (t === "确认" || t === "确定") && !el.disabled && !String(el.className || "").includes("disabled");
+          });
+          if (btns.length > 0) {
+            btns[0].click();
+            return true;
+          }
+          return false;
+        }"""
+        confirmed = bool(target_ctx.evaluate(confirm_js, arg=is_iframe))
+        if not confirmed and is_iframe:
+            confirmed = bool(page.evaluate(confirm_js, arg=False))
         if not confirmed:
+            print(f"  [InArticleAd] Slot {slot}: CONFIRM_BUTTON_NOT_FOUND | is_iframe={is_iframe}")
             return {"status": "CONFIRM_BUTTON_NOT_FOUND", "selected_categories": chosen}
 
-        page.wait_for_timeout(800)
+        page.wait_for_timeout(1000)
         after = _read_in_article_ad_status(page)
         if after == "ENABLED":
             dialog_opened = False
-            print(f"  [InArticleAd] Enabled smart-insert ad on slot {slot}: categories={chosen or list(already_selected)}")
+            print(f"  [InArticleAd] Slot {slot}: ENABLED_SMART_INSERT (is_iframe={is_iframe}, categories={chosen or list(already_selected)})")
             return {"status": "ENABLED_SMART_INSERT", "selected_categories": chosen}
+        print(f"  [InArticleAd] Slot {slot}: POST_CONFIRM_{after} (is_iframe={is_iframe}, categories={chosen})")
         return {"status": f"POST_CONFIRM_{after}", "selected_categories": chosen}
     except Exception as exc:
         diag = ""
