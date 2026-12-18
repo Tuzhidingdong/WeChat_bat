@@ -11,6 +11,7 @@ config/vpn_heartbeat.json
 config/windows_runtime.json
 
 # Browser sessions, runtime data and generated work
+Artificial_PDF/
 data/
 work/
 logs/

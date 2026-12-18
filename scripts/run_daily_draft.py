@@ -316,6 +316,23 @@ def resolve_stage1_paper(
 
         harvester.get_excluded_dois = _excluded_with_reservations  # type: ignore[method-assign]
 
+    # Priority intake: check Artificial_PDF/<chenghe|guoke> for newest unpublished PDF first.
+    try:
+        try:
+            from scripts.artificial_pdf import resolve_artificial_pdf_paper
+        except ImportError:
+            from artificial_pdf import resolve_artificial_pdf_paper
+        artificial_pick = resolve_artificial_pdf_paper(
+            account_name,
+            excluded_dois=set(harvester.get_excluded_dois()) | combined_extra,
+            metadata_fetcher=getattr(harvester, "_fetch_doi_metadata", None),
+            cache_dir=getattr(harvester, "cache_dir", Path("data/literature_cache")),
+        )
+        if artificial_pick is not None:
+            return artificial_pick
+    except Exception as exc:
+        print(f"  [ArtificialPDF] Priority intake error (falling back to normal harvester): {exc}")
+
     rec = harvester.discover_and_download_fresh_paper(
         account_key=account_name,
         preferred_domain_tag=preferred_domain_tag,
@@ -968,6 +985,21 @@ def _run_daily_pipeline_impl(
                         saved_job_urls.append(str(jp["url"]))
         if saved_job_urls:
             record_seen_job_urls(account_name, saved_job_urls)
+
+        # Record Artificial PDF as seen only after the draft is actually saved.
+        art_sha = str((paper_meta or {}).get("artificial_pdf_sha256") or "").strip()
+        if art_sha:
+            try:
+                from scripts.artificial_pdf import record_seen_artificial_pdf
+            except ImportError:
+                from artificial_pdf import record_seen_artificial_pdf
+            record_seen_artificial_pdf(
+                account_name,
+                sha256=art_sha,
+                doi=doi,
+                filename=str((paper_meta or {}).get("artificial_pdf_filename") or ""),
+                appmsgid=result.get("appmsgid"),
+            )
 
     readback = result.get("draft_readback_verification") or result.get("api_readback_verification") or {}
     summary = {
