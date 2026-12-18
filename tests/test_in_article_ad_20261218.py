@@ -1,0 +1,114 @@
+from __future__ import annotations
+
+from scripts import native_collection_assigner as nca
+
+
+class _FakeKeyboard:
+    def __init__(self):
+        self.pressed: list[str] = []
+
+    def press(self, key: str):
+        self.pressed.append(key)
+
+
+class _FakeAdPage:
+    def __init__(self, initial_status: str = "DISABLED", chips=None, *, fail_open: bool = False):
+        self.status = initial_status
+        self.chips = chips if chips is not None else [
+            {"label": "电商服务", "selected": False},
+            {"label": "教育", "selected": False},
+            {"label": "通讯和IT服务", "selected": True},
+            {"label": "游戏", "selected": False},
+            {"label": "数字传媒内容", "selected": False},
+            {"label": "图书音像", "selected": False},
+        ]
+        self.fail_open = fail_open
+        self.clicked_labels: list[str] = []
+        self.closed_dialog = False
+        self.eval_calls = 0
+        self.keyboard = _FakeKeyboard()
+
+    def evaluate(self, script: str, arg=None):
+        self.eval_calls += 1
+        if "不开启文中广告" in script and "ENABLED" in script:
+            return self.status
+        if "scrollIntoView" in script and "不开启文中广告" in script:
+            return not self.fail_open
+        if "SMART_INSERT_NOT_FOUND" in script:
+            return "OK"
+        if "isGreen" in script:
+            return list(self.chips)
+        if "labelsToClick" in script:
+            self.clicked_labels.extend(arg or [])
+            return len(arg or [])
+        if "确认" in script and "btns[0].click()" in script:
+            self.status = "ENABLED"
+            return True
+        if "cancelBtn" in script:
+            self.closed_dialog = True
+            return True
+        return None
+
+    def wait_for_function(self, script: str, arg=None, timeout: int = 6000):
+        if self.fail_open:
+            raise TimeoutError("modal did not open")
+        return True
+
+    def wait_for_timeout(self, ms: int):
+        pass
+
+
+def test_choose_ad_categories_exact_and_similar_fallback():
+    full = [
+        "电商服务", "婚恋", "教育", "金融", "通讯和IT服务", "软件工具",
+        "游戏", "数字传媒内容", "数字媒体平台", "图书音像", "文娱用品",
+    ]
+    assert nca._choose_ad_categories(full) == [
+        "教育", "通讯和IT服务", "游戏", "数字传媒内容", "图书音像",
+    ]
+
+    # When 2 preferred tags are missing, fill with similar ones (not 婚恋/金融)
+    partial = ["电商服务", "婚恋", "教育", "金融", "软件工具", "数字媒体平台", "游戏", "文娱用品"]
+    chosen = nca._choose_ad_categories(partial)
+    assert len(chosen) == 5
+    assert "教育" in chosen and "游戏" in chosen
+    assert "软件工具" in chosen and "数字媒体平台" in chosen
+    assert "婚恋" not in chosen and "金融" not in chosen
+
+    # Renamed tags fall back to keyword match
+    renamed = ["餐饮", "酒类", "在线教育课程", "云计算与科技", "手机游戏"]
+    chosen_renamed = nca._choose_ad_categories(renamed)
+    assert set(chosen_renamed) == {"在线教育课程", "云计算与科技", "手机游戏"}
+
+    # No matching tags -> returns empty without raising
+    assert nca._choose_ad_categories(["餐饮", "酒类", "婚恋"]) == []
+    assert nca._choose_ad_categories(["全部类目"]) == []
+
+
+def test_only_research_subscription_configures_ad():
+    page = _FakeAdPage("DISABLED")
+    res = nca._configure_in_article_ad_on_current_article(page, "guoke_lowcarbon", {"slot": 1})
+    assert res["status"] == "SKIPPED_ACCOUNT"
+    assert page.eval_calls == 0
+
+
+def test_enables_ad_for_all_slots_skips_already_selected_and_stays_idempotent():
+    for slot in (1, 2, 3, 4):
+        page = _FakeAdPage("DISABLED")
+        res = nca._configure_in_article_ad_on_current_article(page, "research_subscription", {"slot": slot})
+        assert res["status"] == "ENABLED_SMART_INSERT"
+        assert "通讯和IT服务" not in page.clicked_labels  # already selected -> don't toggle off
+        assert set(page.clicked_labels) == {"教育", "游戏", "数字传媒内容", "图书音像"}
+        assert not page.closed_dialog
+
+        # Second call is idempotent
+        res2 = nca._configure_in_article_ad_on_current_article(page, "research_subscription", {"slot": slot})
+        assert res2["status"] == "ALREADY_ENABLED"
+
+
+def test_unavailable_or_failed_ad_ui_is_non_blocking():
+    page = _FakeAdPage("UNAVAILABLE")
+    assert nca._configure_in_article_ad_on_current_article(page, "research_subscription", {"slot": 1})["status"] == "UNAVAILABLE"
+
+    page2 = _FakeAdPage("DISABLED", fail_open=True)
+    assert nca._configure_in_article_ad_on_current_article(page2, "research_subscription", {"slot": 1})["status"] == "TRIGGER_NOT_FOUND"

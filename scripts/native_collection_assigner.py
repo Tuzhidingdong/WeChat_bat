@@ -500,6 +500,441 @@ def _declare_original_on_current_article(page, target: dict) -> str:
         return f"ERROR:{type(exc).__name__}"
 
 
+IN_ARTICLE_AD_ACCOUNTS: frozenset[str] = frozenset({"research_subscription"})
+IN_ARTICLE_AD_PREFERRED_CATEGORIES: tuple[str, ...] = (
+    "教育",
+    "通讯和IT服务",
+    "游戏",
+    "数字传媒内容",
+    "图书音像",
+)
+IN_ARTICLE_AD_SIMILAR_CATEGORIES: tuple[str, ...] = (
+    "软件工具",
+    "数字媒体平台",
+    "文娱用品",
+    "电器数码",
+    "教育培训",
+    "职业教育",
+    "文化娱乐",
+    "阅读",
+    "出版",
+    "科技",
+    "互联网",
+    "IT服务",
+    "通讯",
+    "传媒",
+    "影视",
+    "游戏电竞",
+)
+IN_ARTICLE_AD_SIMILAR_KEYWORDS: tuple[str, ...] = (
+    "教育", "培训", "学术", "科研", "留学", "考试",
+    "通讯", "IT", "软件", "科技", "数码", "互联网", "云计算", "人工智能", "电子",
+    "游戏", "电竞", "动漫",
+    "传媒", "媒体", "文娱", "文化", "娱乐", "影视", "音乐", "视频",
+    "图书", "音像", "阅读", "出版", "书籍",
+)
+
+
+def _choose_ad_categories(
+    available_labels: list[str],
+    *,
+    preferred: tuple[str, ...] = IN_ARTICLE_AD_PREFERRED_CATEGORIES,
+    similar: tuple[str, ...] = IN_ARTICLE_AD_SIMILAR_CATEGORIES,
+    keywords: tuple[str, ...] = IN_ARTICLE_AD_SIMILAR_KEYWORDS,
+) -> list[str]:
+    """Select preferred ad categories first, then fill missing slots with similar ones."""
+    seen_avail: set[str] = set()
+    clean: list[str] = []
+    for raw in available_labels or []:
+        label = str(raw or "").strip()
+        if not label or label == "全部类目" or label in seen_avail:
+            continue
+        seen_avail.add(label)
+        clean.append(label)
+    if not clean:
+        return []
+
+    target_count = len(preferred)
+    chosen: list[str] = []
+    chosen_set: set[str] = set()
+
+    # 1. Exact matches against preferred list (in preferred order)
+    avail_set = set(clean)
+    for pref in preferred:
+        if pref in avail_set and pref not in chosen_set:
+            chosen.append(pref)
+            chosen_set.add(pref)
+
+    # 2. Exact matches against similar fallback list (only if some preferred were missing)
+    if len(chosen) < target_count:
+        for sim in similar:
+            if sim in avail_set and sim not in chosen_set:
+                chosen.append(sim)
+                chosen_set.add(sim)
+                if len(chosen) >= target_count:
+                    break
+
+    # 3. Substring keyword fallback (handles WeChat taxonomy renames)
+    if len(chosen) < target_count:
+        lower_keywords = [kw.lower() for kw in keywords]
+        for label in clean:
+            if label in chosen_set:
+                continue
+            low = label.lower()
+            if any(kw in low for kw in lower_keywords):
+                chosen.append(label)
+                chosen_set.add(label)
+                if len(chosen) >= target_count:
+                    break
+
+    return chosen
+
+
+def _read_in_article_ad_status(page) -> str:
+    """Read the current article's mid-article ad status ('ENABLED', 'DISABLED', or 'UNAVAILABLE')."""
+    try:
+        status = page.evaluate(
+            """() => {
+              const norm = (s) => String(s || "").replace(/\\s+/g, " ").trim();
+              const isVisible = (el) => {
+                if (!el) return false;
+                const st = window.getComputedStyle(el);
+                if (!st || st.display === "none" || st.visibility === "hidden" || st.opacity === "0") return false;
+                const r = el.getBoundingClientRect();
+                return r.width > 0 && r.height > 0;
+              };
+              const rows = [...document.querySelectorAll(
+                ".setting-group__item, .weui-desktop-form__control-group, .appmsg_setting_item, div, section, li"
+              )];
+              const matches = [];
+              for (const row of rows) {
+                if (!isVisible(row)) continue;
+                const txt = norm(row.innerText || row.textContent);
+                if (!txt || txt.length > 220) continue;
+                if (!txt.includes("广告")) continue;
+                if (!(txt.includes("文中广告") || txt.includes("关键词广告") || txt.includes("留言区广告"))) continue;
+                if (txt.includes("程序化广告") && txt.includes("插入方式")) continue;
+                matches.push({ el: row, txt });
+              }
+              matches.sort((a, b) => a.el.querySelectorAll("*").length - b.el.querySelectorAll("*").length);
+              for (const item of matches) {
+                const txt = item.txt;
+                if (txt.includes("不开启文中广告") || txt.includes("不展示文中广告") || txt.includes("未开启文中广告")) {
+                  return "DISABLED";
+                }
+                if (txt.includes("文中广告")) {
+                  return "ENABLED";
+                }
+              }
+              return "UNAVAILABLE";
+            }"""
+        )
+        return str(status or "UNAVAILABLE")
+    except Exception:
+        return "UNAVAILABLE"
+
+
+def _close_ad_dialog_if_open(page) -> None:
+    """Best-effort close any still-open '程序化广告' dialog so it never blocks later UI actions."""
+    try:
+        closed = page.evaluate(
+            """() => {
+              const norm = (s) => String(s || "").replace(/\\s+/g, " ").trim();
+              const isVisible = (el) => {
+                if (!el) return false;
+                const st = window.getComputedStyle(el);
+                if (!st || st.display === "none" || st.visibility === "hidden" || st.opacity === "0") return false;
+                const r = el.getBoundingClientRect();
+                return r.width > 0 && r.height > 0;
+              };
+              const dialogs = [...document.querySelectorAll(
+                ".weui-desktop-dialog, [role='dialog'], .dialog_wrp, div"
+              )].filter((el) => {
+                if (!isVisible(el)) return false;
+                const t = norm(el.innerText || el.textContent);
+                return t.includes("程序化广告") && (t.includes("插入方式") || t.includes("商品类目"));
+              });
+              dialogs.sort((a, b) => a.querySelectorAll("*").length - b.querySelectorAll("*").length);
+              const dlg = dialogs[0];
+              if (!dlg) return false;
+              const cancelBtn = [...dlg.querySelectorAll("button, a")].find(
+                (el) => isVisible(el) && norm(el.innerText || el.textContent) === "取消"
+              );
+              if (cancelBtn) { cancelBtn.click(); return true; }
+              const closeBtn = dlg.querySelector(".weui-desktop-dialog__close-btn, [aria-label='关闭'], .close");
+              if (closeBtn && isVisible(closeBtn)) { closeBtn.click(); return true; }
+              return false;
+            }"""
+        )
+        if closed:
+            page.wait_for_timeout(300)
+        else:
+            try:
+                page.keyboard.press("Escape")
+                page.wait_for_timeout(200)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
+def _configure_in_article_ad_on_current_article(page, account_key: str, target: dict) -> dict[str, Any]:
+    """Enable smart-insert mid-article ad ('文中广告 -> 智能插入') for eligible accounts.
+
+    Strictly non-blocking: any missing UI element, renamed category, or unexpected error
+    is logged and returned as a diagnostic status without ever blocking draft or collection save.
+    """
+    acct = str(account_key or "").strip().lower()
+    if acct not in IN_ARTICLE_AD_ACCOUNTS:
+        return {"status": "SKIPPED_ACCOUNT", "selected_categories": []}
+
+    slot = int(target.get("slot") or 0)
+    current = _read_in_article_ad_status(page)
+    if current == "ENABLED":
+        return {"status": "ALREADY_ENABLED", "selected_categories": []}
+    if current != "DISABLED":
+        return {"status": "UNAVAILABLE", "selected_categories": []}
+
+    dialog_opened = False
+    try:
+        clicked = page.evaluate(
+            """() => {
+              const norm = (s) => String(s || "").replace(/\\s+/g, " ").trim();
+              const isVisible = (el) => {
+                if (!el) return false;
+                const st = window.getComputedStyle(el);
+                if (!st || st.display === "none" || st.visibility === "hidden" || st.opacity === "0") return false;
+                const r = el.getBoundingClientRect();
+                return r.width > 0 && r.height > 0;
+              };
+              const candidates = [...document.querySelectorAll("a, span, div, button")].filter((el) => {
+                if (!isVisible(el)) return false;
+                const t = norm(el.innerText || el.textContent);
+                if (!t || t.length > 120) return false;
+                return t.includes("不开启文中广告") || t.includes("不展示文中广告") || t.includes("未开启文中广告");
+              });
+              candidates.sort((a, b) => a.querySelectorAll("*").length - b.querySelectorAll("*").length);
+              if (candidates.length > 0) {
+                candidates[0].scrollIntoView({ block: "center" });
+                candidates[0].click();
+                return true;
+              }
+              return false;
+            }"""
+        )
+        if not clicked:
+            return {"status": "TRIGGER_NOT_FOUND", "selected_categories": []}
+
+        page.wait_for_function(
+            """() => {
+              const txt = document.body?.innerText || "";
+              return txt.includes("程序化广告") && txt.includes("文中广告") && (txt.includes("插入方式") || txt.includes("智能插入"));
+            }""",
+            timeout=6000,
+        )
+        dialog_opened = True
+        page.wait_for_timeout(300)
+
+        # Ensure '文中广告' tab is active and '智能插入' radio is selected
+        radio_state = page.evaluate(
+            """() => {
+              const norm = (s) => String(s || "").replace(/\\s+/g, " ").trim();
+              const isVisible = (el) => {
+                if (!el) return false;
+                const st = window.getComputedStyle(el);
+                if (!st || st.display === "none" || st.visibility === "hidden" || st.opacity === "0") return false;
+                const r = el.getBoundingClientRect();
+                return r.width > 0 && r.height > 0;
+              };
+              const dialogs = [...document.querySelectorAll(
+                ".weui-desktop-dialog, [role='dialog'], .dialog_wrp, div"
+              )].filter((el) => {
+                if (!isVisible(el)) return false;
+                const t = norm(el.innerText || el.textContent);
+                return t.includes("程序化广告") && t.includes("文中广告") && (t.includes("插入方式") || t.includes("智能插入"));
+              });
+              dialogs.sort((a, b) => a.querySelectorAll("*").length - b.querySelectorAll("*").length);
+              const dlg = dialogs[0];
+              if (!dlg) return "DIALOG_NOT_FOUND";
+
+              // Ensure '智能插入' radio is selected
+              const smartLabels = [...dlg.querySelectorAll("label, span, div")].filter((el) => {
+                if (!isVisible(el)) return false;
+                return norm(el.innerText || el.textContent) === "智能插入";
+              });
+              smartLabels.sort((a, b) => a.querySelectorAll("*").length - b.querySelectorAll("*").length);
+              if (smartLabels.length === 0) return "SMART_INSERT_NOT_FOUND";
+              const radio = smartLabels[0].closest("label")?.querySelector("input[type='radio']");
+              if (!radio || !radio.checked) {
+                (smartLabels[0].closest("label") || smartLabels[0]).click();
+              }
+              return "OK";
+            }"""
+        )
+        if radio_state != "OK":
+            return {"status": str(radio_state), "selected_categories": []}
+
+        page.wait_for_timeout(300)
+
+        # Read available category chips and their current selection state
+        chips = page.evaluate(
+            """() => {
+              const norm = (s) => String(s || "").replace(/\\s+/g, " ").trim();
+              const isVisible = (el) => {
+                if (!el) return false;
+                const st = window.getComputedStyle(el);
+                if (!st || st.display === "none" || st.visibility === "hidden" || st.opacity === "0") return false;
+                const r = el.getBoundingClientRect();
+                return r.width > 0 && r.height > 0;
+              };
+              const isGreen = (colorStr) => {
+                const m = String(colorStr || "").match(/rgba?\\((\\d+),\\s*(\\d+),\\s*(\\d+)/i);
+                if (!m) return false;
+                const r = Number(m[1]), g = Number(m[2]), b = Number(m[3]);
+                return g > 130 && g > r + 40 && g > b + 20;
+              };
+              const dialogs = [...document.querySelectorAll(
+                ".weui-desktop-dialog, [role='dialog'], .dialog_wrp, div"
+              )].filter((el) => {
+                if (!isVisible(el)) return false;
+                const t = norm(el.innerText || el.textContent);
+                return t.includes("程序化广告") && (t.includes("商品类目") || t.includes("插入方式"));
+              });
+              dialogs.sort((a, b) => a.querySelectorAll("*").length - b.querySelectorAll("*").length);
+              const dlg = dialogs[0];
+              if (!dlg) return [];
+
+              const ignore = new Set([
+                "程序化广告", "文中广告", "留言区广告", "关键词广告",
+                "插入方式", "智能插入", "手动插入", "不展示文中广告",
+                "商品类目", "全部类目", "保存设置", "保存为默认设置",
+                "确认", "确定", "取消", "关闭"
+              ]);
+              const byText = new Map();
+              for (const el of dlg.querySelectorAll("span, label, button, li, div, a")) {
+                if (!isVisible(el)) continue;
+                const t = norm(el.innerText || el.textContent);
+                if (!t || t.length > 16 || ignore.has(t)) continue;
+                if (t.includes(" ") || t.includes("，") || t.includes("。") || t.includes("；") || t.includes("：")) continue;
+                const st = window.getComputedStyle(el);
+                const r = el.getBoundingClientRect();
+                if (r.width < 24 || r.width > 200 || r.height < 18 || r.height > 48) continue;
+                const hasBorder = parseFloat(st.borderTopWidth || "0") > 0 || (st.backgroundColor && st.backgroundColor !== "rgba(0, 0, 0, 0)");
+                const cls = String(el.className || "").toLowerCase();
+                if (!hasBorder && !cls.includes("tag") && !cls.includes("item") && !cls.includes("category") && !cls.includes("chip")) continue;
+                const selected = (
+                  el.getAttribute("aria-checked") === "true"
+                  || el.getAttribute("aria-pressed") === "true"
+                  || /(^|[\\s_-])(selected|checked|active|current)([\\s_-]|$)/.test(cls)
+                  || isGreen(st.color)
+                  || isGreen(st.borderTopColor)
+                  || Boolean(el.querySelector("input[type='checkbox']:checked"))
+                );
+                const prev = byText.get(t);
+                if (!prev || el.querySelectorAll("*").length < prev.depth || selected) {
+                  byText.set(t, { label: t, selected, depth: el.querySelectorAll("*").length });
+                }
+              }
+              return [...byText.values()].map(({ label, selected }) => ({ label, selected }));
+            }"""
+        ) or []
+
+        available_labels = [str(c.get("label") or "") for c in chips if isinstance(c, dict)]
+        already_selected = {str(c.get("label") or "") for c in chips if isinstance(c, dict) and c.get("selected")}
+        chosen = _choose_ad_categories(available_labels)
+        to_click = [label for label in chosen if label not in already_selected]
+
+        if to_click:
+            page.evaluate(
+                """(labelsToClick) => {
+                  const targetSet = new Set(labelsToClick || []);
+                  const norm = (s) => String(s || "").replace(/\\s+/g, " ").trim();
+                  const isVisible = (el) => {
+                    if (!el) return false;
+                    const st = window.getComputedStyle(el);
+                    if (!st || st.display === "none" || st.visibility === "hidden" || st.opacity === "0") return false;
+                    const r = el.getBoundingClientRect();
+                    return r.width > 0 && r.height > 0;
+                  };
+                  const dialogs = [...document.querySelectorAll(
+                    ".weui-desktop-dialog, [role='dialog'], .dialog_wrp, div"
+                  )].filter((el) => {
+                    if (!isVisible(el)) return false;
+                    const t = norm(el.innerText || el.textContent);
+                    return t.includes("程序化广告") && (t.includes("商品类目") || t.includes("插入方式"));
+                  });
+                  dialogs.sort((a, b) => a.querySelectorAll("*").length - b.querySelectorAll("*").length);
+                  const dlg = dialogs[0];
+                  if (!dlg) return 0;
+                  const clicked = new Set();
+                  const nodes = [...dlg.querySelectorAll("span, label, button, li, div, a")].filter((el) => {
+                    if (!isVisible(el)) return false;
+                    return targetSet.has(norm(el.innerText || el.textContent));
+                  });
+                  nodes.sort((a, b) => a.querySelectorAll("*").length - b.querySelectorAll("*").length);
+                  for (const el of nodes) {
+                    const t = norm(el.innerText || el.textContent);
+                    if (clicked.has(t)) continue;
+                    el.click();
+                    clicked.add(t);
+                  }
+                  return clicked.size;
+                }""",
+                arg=to_click,
+            )
+            page.wait_for_timeout(250)
+
+        # Keep existing/chosen categories; click '确认' (or '确定')
+        confirmed = page.evaluate(
+            """() => {
+              const norm = (s) => String(s || "").replace(/\\s+/g, " ").trim();
+              const isVisible = (el) => {
+                if (!el) return false;
+                const st = window.getComputedStyle(el);
+                if (!st || st.display === "none" || st.visibility === "hidden" || st.opacity === "0") return false;
+                const r = el.getBoundingClientRect();
+                return r.width > 0 && r.height > 0;
+              };
+              const dialogs = [...document.querySelectorAll(
+                ".weui-desktop-dialog, [role='dialog'], .dialog_wrp, div"
+              )].filter((el) => {
+                if (!isVisible(el)) return false;
+                const t = norm(el.innerText || el.textContent);
+                return t.includes("程序化广告") && (t.includes("确认") || t.includes("确定"));
+              });
+              dialogs.sort((a, b) => a.querySelectorAll("*").length - b.querySelectorAll("*").length);
+              const dlg = dialogs[0];
+              if (!dlg) return false;
+              const btns = [...dlg.querySelectorAll("button, a")].filter((el) => {
+                if (!isVisible(el)) return false;
+                const t = norm(el.innerText || el.textContent);
+                return (t === "确认" || t === "确定") && !el.disabled && !String(el.className || "").includes("disabled");
+              });
+              if (btns.length > 0) {
+                btns[0].click();
+                return true;
+              }
+              return false;
+            }"""
+        )
+        if not confirmed:
+            return {"status": "CONFIRM_BUTTON_NOT_FOUND", "selected_categories": chosen}
+
+        page.wait_for_timeout(800)
+        after = _read_in_article_ad_status(page)
+        if after == "ENABLED":
+            dialog_opened = False
+            print(f"  [InArticleAd] Enabled smart-insert ad on slot {slot}: categories={chosen or list(already_selected)}")
+            return {"status": "ENABLED_SMART_INSERT", "selected_categories": chosen}
+        return {"status": f"POST_CONFIRM_{after}", "selected_categories": chosen}
+    except Exception as exc:
+        print(f"  [InArticleAd] Warning on slot {slot} (non-blocking): {exc}")
+        return {"status": f"ERROR:{type(exc).__name__}", "selected_categories": []}
+    finally:
+        if dialog_opened:
+            _close_ad_dialog_if_open(page)
+
+
 def _open_collection_settings(page, selectors: dict, target: dict) -> None:
     """Follow the confirmed UI path: Next -> More Settings -> Collection."""
     configured_next = str(selectors.get("collection_next_step") or "").strip()
@@ -617,6 +1052,7 @@ def assign_native_collections_on_page(
     # Each article follows the confirmed UI path. Already-correct assignments remain idempotent.
     slot_errors: list[str] = []
     original_actions: dict[int, str] = {}
+    ad_actions: dict[int, dict[str, Any]] = {}
     for batch_attempt in range(2):
         slot_errors = []
         transient_retry = False
@@ -629,6 +1065,11 @@ def assign_native_collections_on_page(
                     original_actions[slot_num] = orig_res
                 else:
                     original_actions[slot_num] = "SKIPPED_SLOT1"
+                try:
+                    ad_actions[slot_num] = _configure_in_article_ad_on_current_article(page, account_key, target)
+                except Exception as ad_exc:
+                    print(f"  [InArticleAd] Unexpected non-blocking error on slot {slot_num}: {ad_exc}")
+                    ad_actions[slot_num] = {"status": f"ERROR:{type(ad_exc).__name__}", "selected_categories": []}
                 selected = _read_selected_collection(page, selectors)
                 expected = target["collection_name"]
                 if selected == expected:
@@ -711,6 +1152,9 @@ def assign_native_collections_on_page(
             )
         slot_num = int(target.get("slot") or 0)
         persisted_orig = "SKIPPED_SLOT1" if slot_num <= 1 else _read_original_status(page)
+        ad_eligible = str(account_key or "").strip().lower() in IN_ARTICLE_AD_ACCOUNTS
+        persisted_ad = _read_in_article_ad_status(page) if ad_eligible else "SKIPPED_ACCOUNT"
+        ad_info = ad_actions.get(slot_num) or {}
         verified.append({
             "slot": target["slot"],
             "title": target["title"],
@@ -720,6 +1164,9 @@ def assign_native_collections_on_page(
             "status": "DRAFT_SELECTION_VERIFIED",
             "original_status": persisted_orig,
             "original_action": original_actions.get(slot_num, "SKIPPED_SLOT1" if slot_num <= 1 else "UNAVAILABLE"),
+            "ad_status": persisted_ad,
+            "ad_action": ad_info.get("status", "SKIPPED_ACCOUNT" if not ad_eligible else "UNAVAILABLE"),
+            "ad_categories": ad_info.get("selected_categories", []),
         })
     return {
         "collection_state": "DRAFT_SELECTION_VERIFIED",
