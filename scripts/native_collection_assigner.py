@@ -635,7 +635,7 @@ def _read_in_article_ad_status(page) -> str:
 
 
 def _close_ad_dialog_if_open(page) -> None:
-    """Best-effort close any still-open '程序化广告' dialog so it never blocks later UI actions."""
+    """Best-effort close any still-open ad/modal dialog so it never blocks later UI actions."""
     try:
         closed = page.evaluate(
             """() => {
@@ -648,18 +648,24 @@ def _close_ad_dialog_if_open(page) -> None:
                 return r.width > 0 && r.height > 0;
               };
               const dialogs = [...document.querySelectorAll(
-                ".weui-desktop-dialog, [role='dialog'], .dialog_wrp, div"
-              )].filter((el) => {
-                if (!isVisible(el)) return false;
-                const t = norm(el.innerText || el.textContent);
-                return t.includes("程序化广告") && (t.includes("插入方式") || t.includes("商品类目"));
+                ".weui-desktop-dialog, [role='dialog'], .dialog_wrp"
+              )].filter((el) => isVisible(el));
+              // Prefer dialogs mentioning ad/traffic-master first; otherwise close the last visible dialog.
+              dialogs.sort((a, b) => {
+                const ta = norm(a.innerText || a.textContent);
+                const tb = norm(b.innerText || b.textContent);
+                const sa = (ta.includes("程序化广告") || ta.includes("文中广告") || ta.includes("流量主") || ta.includes("广告")) ? 0 : 1;
+                const sb = (tb.includes("程序化广告") || tb.includes("文中广告") || tb.includes("流量主") || tb.includes("广告")) ? 0 : 1;
+                if (sa !== sb) return sa - sb;
+                return a.querySelectorAll("*").length - b.querySelectorAll("*").length;
               });
-              dialogs.sort((a, b) => a.querySelectorAll("*").length - b.querySelectorAll("*").length);
               const dlg = dialogs[0];
               if (!dlg) return false;
-              const cancelBtn = [...dlg.querySelectorAll("button, a")].find(
-                (el) => isVisible(el) && norm(el.innerText || el.textContent) === "取消"
-              );
+              const cancelBtn = [...dlg.querySelectorAll("button, a")].find((el) => {
+                if (!isVisible(el)) return false;
+                const t = norm(el.innerText || el.textContent);
+                return t === "取消" || t === "我知道了" || t === "知道了" || t === "关闭";
+              });
               if (cancelBtn) { cancelBtn.click(); return true; }
               const closeBtn = dlg.querySelector(".weui-desktop-dialog__close-btn, [aria-label='关闭'], .close");
               if (closeBtn && isVisible(closeBtn)) { closeBtn.click(); return true; }
@@ -667,13 +673,12 @@ def _close_ad_dialog_if_open(page) -> None:
             }"""
         )
         if closed:
-            page.wait_for_timeout(300)
-        else:
-            try:
-                page.keyboard.press("Escape")
-                page.wait_for_timeout(200)
-            except Exception:
-                pass
+            page.wait_for_timeout(350)
+        try:
+            page.keyboard.press("Escape")
+            page.wait_for_timeout(200)
+        except Exception:
+            pass
     except Exception:
         pass
 
@@ -725,14 +730,21 @@ def _configure_in_article_ad_on_current_article(page, account_key: str, target: 
         if not clicked:
             return {"status": "TRIGGER_NOT_FOUND", "selected_categories": []}
 
+        # Mark dialog as potentially opened immediately after clicking so `finally`
+        # always cleans up any overlay/modal even if `wait_for_function` times out.
+        dialog_opened = True
+
         page.wait_for_function(
             """() => {
               const txt = document.body?.innerText || "";
-              return txt.includes("程序化广告") && txt.includes("文中广告") && (txt.includes("插入方式") || txt.includes("智能插入"));
+              return (
+                txt.includes("程序化广告")
+                || (txt.includes("插入方式") && txt.includes("商品类目"))
+                || (txt.includes("智能插入") && txt.includes("不展示文中广告"))
+              );
             }""",
-            timeout=6000,
+            timeout=5000,
         )
-        dialog_opened = True
         page.wait_for_timeout(300)
 
         # Ensure '文中广告' tab is active and '智能插入' radio is selected
@@ -928,7 +940,22 @@ def _configure_in_article_ad_on_current_article(page, account_key: str, target: 
             return {"status": "ENABLED_SMART_INSERT", "selected_categories": chosen}
         return {"status": f"POST_CONFIRM_{after}", "selected_categories": chosen}
     except Exception as exc:
-        print(f"  [InArticleAd] Warning on slot {slot} (non-blocking): {exc}")
+        diag = ""
+        try:
+            diag = str(page.evaluate(
+                """() => {
+                  const dlgs = [...document.querySelectorAll(".weui-desktop-dialog, [role='dialog'], .dialog_wrp")]
+                    .filter((el) => {
+                      const st = window.getComputedStyle(el);
+                      const r = el.getBoundingClientRect();
+                      return st && st.display !== "none" && st.visibility !== "hidden" && r.width > 0 && r.height > 0;
+                    });
+                  return dlgs.length ? String(dlgs[0].innerText || "").replace(/\\s+/g, " ").slice(0, 120) : "no_visible_dialog";
+                }"""
+            ) or "")
+        except Exception:
+            pass
+        print(f"  [InArticleAd] Warning on slot {slot} (non-blocking): {exc} | dialog={diag}")
         return {"status": f"ERROR:{type(exc).__name__}", "selected_categories": []}
     finally:
         if dialog_opened:

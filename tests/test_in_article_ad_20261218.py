@@ -12,7 +12,7 @@ class _FakeKeyboard:
 
 
 class _FakeAdPage:
-    def __init__(self, initial_status: str = "DISABLED", chips=None, *, fail_open: bool = False):
+    def __init__(self, initial_status: str = "DISABLED", chips=None, *, fail_open: bool = False, fail_wait: bool = False):
         self.status = initial_status
         self.chips = chips if chips is not None else [
             {"label": "电商服务", "selected": False},
@@ -23,6 +23,7 @@ class _FakeAdPage:
             {"label": "图书音像", "selected": False},
         ]
         self.fail_open = fail_open
+        self.fail_wait = fail_wait
         self.clicked_labels: list[str] = []
         self.closed_dialog = False
         self.eval_calls = 0
@@ -50,7 +51,7 @@ class _FakeAdPage:
         return None
 
     def wait_for_function(self, script: str, arg=None, timeout: int = 6000):
-        if self.fail_open:
+        if self.fail_open or self.fail_wait:
             raise TimeoutError("modal did not open")
         return True
 
@@ -112,3 +113,9 @@ def test_unavailable_or_failed_ad_ui_is_non_blocking():
 
     page2 = _FakeAdPage("DISABLED", fail_open=True)
     assert nca._configure_in_article_ad_on_current_article(page2, "research_subscription", {"slot": 1})["status"] == "TRIGGER_NOT_FOUND"
+
+    # When trigger click succeeded but wait_for_function timed out, any lingering dialog must be closed
+    page3 = _FakeAdPage("DISABLED", fail_wait=True)
+    res3 = nca._configure_in_article_ad_on_current_article(page3, "research_subscription", {"slot": 2})
+    assert res3["status"] == "ERROR:TimeoutError"
+    assert page3.closed_dialog is True
