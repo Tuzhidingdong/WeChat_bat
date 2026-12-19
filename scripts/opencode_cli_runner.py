@@ -2332,7 +2332,8 @@ class OpenCodeCLIClient:
                             )
                         raise OpenCodeCLIError(
                             f"Completed CLI Job {job_id} has a verified result for a different identity, "
-                            "but its output path overlaps this request. The Job-local evidence was preserved; no output was overwritten."
+                            "but its output path overlaps this request. The Job-local evidence was preserved; "
+                            "no output was overwritten. No Worker was dispatched."
                         )
                     # Different identity and non-overlapping output paths: best-effort
                     # job-local preservation; never block an unrelated new dispatch

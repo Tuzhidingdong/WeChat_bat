@@ -8421,6 +8421,32 @@ def _verify_translation_finalization(
         return False, f"Finalization proof verification failed: {type(exc).__name__}: {exc}"
 
 
+def _is_pre_dispatch_blocked_error(err_text: str | None) -> bool:
+    low = str(err_text or "").lower()
+    return (
+        "no worker was dispatched" in low
+        or "no new worker was dispatched" in low
+        or "no output was overwritten" in low
+    )
+
+
+def _is_pre_dispatch_blocked_record(record: dict[str, Any] | None) -> bool:
+    if not isinstance(record, dict):
+        return False
+    if record.get("job_id"):
+        return False
+    if record.get("state") in {"pre_dispatch_blocked", "dispatch_blocked", "rejected_pre_submission"}:
+        return True
+    if record.get("job_created") is False:
+        return True
+    return _is_pre_dispatch_blocked_error(str(record.get("error") or ""))
+
+
+def _make_reviewer_attempt_result_path(base_path: Path, tag: str) -> Path:
+    safe_tag = re.sub(r"[^a-zA-Z0-9._-]+", "_", str(tag or "attempt")).strip("._-")[:64] or "attempt"
+    return base_path.with_name(f"{base_path.stem}.{safe_tag}{base_path.suffix}")
+
+
 def run_full_translation_worker(
     project_root: str,
     paper_bundle_path: Path,
@@ -8907,6 +8933,7 @@ def run_full_translation_worker(
             saved_review_job
             if saved_review_job.get("state") in {"starting", "running", "outcome_unknown"}
             and saved_review_job.get("input_signature") == review_input_signature
+            and not _is_pre_dispatch_blocked_record(saved_review_job)
             else None
         )
         if active_review_job:
@@ -8947,13 +8974,24 @@ def run_full_translation_worker(
                     continue
             attempt_started = time.monotonic()
             job_id = pending_review_job.get("job_id") if resuming_review_job else None
+            if resuming_review_job and pending_review_job and pending_review_job.get("result_path"):
+                attempt_review_path = Path(str(pending_review_job["result_path"]))
+            elif resuming_review_job:
+                attempt_review_path = review_path
+            else:
+                attempt_review_path = _make_reviewer_attempt_result_path(
+                    review_path,
+                    f"r{review_round + 1}_a{attempt_index}_{str(model_id or 'model')[:40]}",
+                )
             if not resuming_review_job:
                 review_path.unlink(missing_ok=True)
+                attempt_review_path.unlink(missing_ok=True)
             try:
                 if not resuming_review_job:
                     _atomic_write_json(review_job_path, {
                         "state": "starting", "input_signature": review_input_signature,
                         "shard_sha256": review_shard_sha256,
+                        "result_path": str(attempt_review_path),
                         "model_id": model_id, "started_at": datetime.now().astimezone().isoformat(),
                     })
                     candidate = _refresh_candidate_for_dispatch(project_root, "reviewer", candidate)
@@ -8969,7 +9007,7 @@ def run_full_translation_worker(
                         worker_slot=f"paper_translation_review_{review_scope}_r{review_round}_{review_input_signature[:8]}",
                         session_strategy="new",
                         allow_over_limit=allow_over_limit,
-                        result_path=str(review_path),
+                        result_path=str(attempt_review_path),
                         input_signature=review_input_signature,
                         authorization_context=candidate.get("authorization_context"),
                     )
@@ -8992,6 +9030,7 @@ def run_full_translation_worker(
                     _atomic_write_json(review_job_path, {
                         "state": "running", "input_signature": review_input_signature,
                         "shard_sha256": review_shard_sha256,
+                        "result_path": str(attempt_review_path),
                         "model_id": model_id, "job_id": job_id,
                         "session_id": review_session_id,
                         "started_at": datetime.now().astimezone().isoformat(),
@@ -9007,7 +9046,7 @@ def run_full_translation_worker(
                 watchdog = _WorkerActivityTracker(
                     project_root=project_root,
                     job_id=job_id,
-                    artifact_path=review_path,
+                    artifact_path=attempt_review_path,
                     max_wall_seconds=max(float(timeout_seconds), 60.0),
                 )
                 stalled_reason: str | None = None
@@ -9050,11 +9089,12 @@ def run_full_translation_worker(
                             state = "interrupted"
                         break
 
-                report_text = (
-                    review_path.read_text(encoding="utf-8", errors="replace")
-                    if review_path.is_file()
-                    else ""
-                )
+                if attempt_review_path.is_file():
+                    report_text = attempt_review_path.read_text(encoding="utf-8", errors="replace")
+                elif review_path.is_file():
+                    report_text = review_path.read_text(encoding="utf-8", errors="replace")
+                else:
+                    report_text = ""
                 if not report_text.strip():
                     report_text = str(terminal.get("final_text") or terminal.get("output") or "")
                 usage = terminal.get("usage_so_far", terminal.get("usage", {}))
@@ -9219,6 +9259,8 @@ def run_full_translation_worker(
                         break
 
                 if state == "completed" and val_res["status"] == "VALID_PASS":
+                    if report_text:
+                        _atomic_write_text(review_path, report_text)
                     _atomic_write_json(review_job_path, {
                         "state": "completed", "input_signature": review_input_signature,
                         "shard_sha256": review_shard_sha256,
@@ -9352,8 +9394,8 @@ def run_full_translation_worker(
                         f"Translation Reviewer job {job_id} may still be active; preserve it and resume/reconcile the same job."
                     ) from exc
                 no_worker_dispatched = (
-                    "no worker was dispatched" in last_error.lower()
-                    or "no new worker was dispatched" in last_error.lower()
+                    getattr(exc, "job_created", None) is False
+                    or _is_pre_dispatch_blocked_error(last_error)
                 )
                 _atomic_write_json(review_job_path, {
                     "state": "pre_dispatch_blocked" if no_worker_dispatched else "outcome_unknown",
@@ -10685,8 +10727,11 @@ Do not use shell commands or write files."""
                 _record_model_attempt(project_root, "writer", model_id, job_id, "outcome_unknown", attempt_started, catalog_source, candidate)
                 return {"success": False, "error": f"Writer job {job_id} may still be active; resume this exact job instead of dispatching a duplicate."}
             is_pre_submission_block = (
-                getattr(e, "job_created", None) is False
-                and getattr(e, "subprocess_started", None) is False
+                (
+                    getattr(e, "job_created", None) is False
+                    and getattr(e, "subprocess_started", None) is False
+                )
+                or _is_pre_dispatch_blocked_error(last_error)
             )
             _atomic_write_json(job_state_path, {
                 "state": "dispatch_blocked" if is_pre_submission_block else "outcome_unknown",
@@ -11031,7 +11076,12 @@ def run_free_reviewer_worker(
             saved_job = json.loads(job_state_path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
             raise RuntimeError(f"Unreadable Reviewer job checkpoint: {job_state_path}")
-    active_job = saved_job if saved_job.get("state") in {"starting", "running", "outcome_unknown", "completed"} else None
+    active_job = (
+        saved_job
+        if saved_job.get("state") in {"starting", "running", "outcome_unknown", "completed"}
+        and not _is_pre_dispatch_blocked_record(saved_job)
+        else None
+    )
     if active_job and active_job.get("state") == "completed" and active_job.get("input_signature") != resume_signature:
         active_job = None
     if active_job:
@@ -11170,12 +11220,24 @@ Rules:
             ):
                 continue
         job_id = pending_job.get("job_id") if resuming_job else None
+        if resuming_job and pending_job and pending_job.get("result_path"):
+            attempt_report_file = Path(str(pending_job["result_path"]))
+        elif resuming_job:
+            attempt_report_file = report_file
+        else:
+            sig_tag = _sha256_bytes(str(resume_signature or "").encode("utf-8"))[:8]
+            attempt_report_file = _make_reviewer_attempt_result_path(
+                report_file,
+                f"{sig_tag}_a{attempt_idx}_{str(model_id or 'model')[:40]}",
+            )
         attempt_started = time.monotonic()
         candidate = candidate_map[model_id]
         try:
             if not resuming_job:
+                attempt_report_file.unlink(missing_ok=True)
                 _atomic_write_json(job_state_path, {
                     "state": "starting", "input_signature": resume_signature,
+                    "result_path": str(attempt_report_file),
                     "model_id": model_id, "started_at": datetime.now().astimezone().isoformat(),
                 })
                 candidate = _refresh_candidate_for_dispatch(project_root, "reviewer", candidate)
@@ -11191,7 +11253,7 @@ Rules:
                     worker_slot=f"lead_reviewer_{reviewer_scope}",
                     session_strategy="new",
                     allow_over_limit=allow_over_limit,
-                    result_path=str(report_file),
+                    result_path=str(attempt_report_file),
                     input_signature=resume_signature or "",
                     authorization_context=candidate.get("authorization_context"),
                 )
@@ -11212,6 +11274,7 @@ Rules:
                     )
                 _atomic_write_json(job_state_path, {
                     "state": "running", "input_signature": resume_signature,
+                    "result_path": str(attempt_report_file),
                     "model_id": model_id, "job_id": job_id,
                     "authorization_context": candidate.get("authorization_context"),
                     "catalog_snapshot_sha256": candidate.get("catalog_snapshot_sha256"),
@@ -11231,7 +11294,7 @@ Rules:
             writer_tracker = _WorkerActivityTracker(
                 project_root=project_root,
                 job_id=str(job_id),
-                artifact_path=report_file,
+                artifact_path=attempt_report_file,
                 max_wall_seconds=float(os.environ.get("WECHAT_WORKER_MAX_WALL_SECONDS", str(max(int(timeout_seconds or 600), 900))) or 900),
             )
             while time.monotonic() < deadline:
@@ -11265,11 +11328,16 @@ Rules:
                 if st == "outcome_unknown":
                     break
 
-            rep_ok = report_file.exists() and report_file.stat().st_size > 30
+            effective_report_file = (
+                attempt_report_file
+                if (attempt_report_file.exists() and attempt_report_file.stat().st_size > 30)
+                else report_file
+            )
+            rep_ok = effective_report_file.exists() and effective_report_file.stat().st_size > 30
             usage = term_res.get("usage_so_far", term_res.get("usage", {}))
             _reconcile_worker_usage(model_id, usage)
             if st == "completed" and rep_ok:
-                rep_text = report_file.read_text(encoding="utf-8", errors="replace")
+                rep_text = effective_report_file.read_text(encoding="utf-8", errors="replace")
                 parsed_rev = parse_structured_review_json(
                     rep_text,
                     expected_attempt_id=attempt_id_str,
@@ -11280,11 +11348,14 @@ Rules:
                     _record_model_attempt(project_root, "reviewer", model_id, job_id, parsed_rev["status"].lower(), attempt_started, catalog_source, candidate, usage)
                     print(f"  [文章审核恢复] 模型 {model_id} 输出异常 ({parsed_rev['status']}: {parsed_rev['error']})，切换下一个已授权审核模型重审...")
                     pending_job = None
+                    attempt_report_file.unlink(missing_ok=True)
                     report_file.unlink(missing_ok=True)
                     continue
                 if parsed_rev["data"] is not None:
                     _atomic_write_json(run_dir / "review_report.json", parsed_rev["data"])
                     report_file.write_text(render_review_markdown(parsed_rev["data"]), encoding="utf-8")
+                elif effective_report_file != report_file:
+                    _atomic_write_text(report_file, rep_text)
                 _record_model_attempt(project_root, "reviewer", model_id, job_id, "completed", attempt_started, catalog_source, candidate, usage)
                 _atomic_write_json(job_state_path, {
                     "state": "completed", "input_signature": resume_signature,
@@ -11351,8 +11422,11 @@ Rules:
                 _record_model_attempt(project_root, "reviewer", model_id, job_id, "outcome_unknown", attempt_started, catalog_source, candidate)
                 return {"success": False, "error": f"Reviewer job {job_id} may still be active; resume this exact job instead of dispatching a duplicate."}
             is_pre_submission_block = (
-                getattr(e, "job_created", None) is False
-                and getattr(e, "subprocess_started", None) is False
+                (
+                    getattr(e, "job_created", None) is False
+                    and getattr(e, "subprocess_started", None) is False
+                )
+                or _is_pre_dispatch_blocked_error(last_error)
             )
             _atomic_write_json(job_state_path, {
                 "state": "dispatch_blocked" if is_pre_submission_block else "outcome_unknown",
